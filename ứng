@@ -62,24 +62,56 @@ local Services = {
     Players           = cloneref(game:GetService("Players")),
     RunService        = cloneref(game:GetService("RunService")),
     VirtualUser       = cloneref(game:GetService("VirtualUser")),
+    TweenService      = cloneref(game:GetService("TweenService")),
 }
 
 local LocalPlayer = Services.Players.LocalPlayer
 local Gardens = Services.Workspace:WaitForChild("Gardens", 10)
 
-local Networking, FruitValueCalc
+local Networking, FruitValueCalc, SeedData, GearShopData, PlayerStateClient
+local okNet, okSeedData, okGearData, okPlayerState = false, false, false, false
 do
     local SharedModules = Services.ReplicatedStorage:WaitForChild("SharedModules", 10)
     if SharedModules then
-        local ok1, mod1 = pcall(require, SharedModules:WaitForChild("Networking", 5))
-        if ok1 then Networking = mod1 end
+        okNet, Networking = pcall(require, SharedModules:WaitForChild("Networking", 5))
+        if not okNet then Networking = nil end
+
         local fvc = SharedModules:FindFirstChild("FruitValueCalc")
         if fvc then
             local ok2, mod2 = pcall(require, fvc)
             if ok2 then FruitValueCalc = mod2 end
         end
+
+        local sd = SharedModules:FindFirstChild("SeedData")
+        if sd then okSeedData, SeedData = pcall(require, sd) end
+
+        local gsd = SharedModules:FindFirstChild("GearShopData")
+        if gsd then okGearData, GearShopData = pcall(require, gsd) end
+    end
+
+    local ClientModules = Services.ReplicatedStorage:FindFirstChild("ClientModules")
+    if ClientModules then
+        local psc = ClientModules:FindFirstChild("PlayerStateClient")
+        if psc then okPlayerState, PlayerStateClient = pcall(require, psc) end
     end
 end
+
+-- Player data replica (cho Sheckles) - sync wait with timeout
+local gearReplica = nil
+if okPlayerState and PlayerStateClient then
+    local ok, rep = pcall(function()
+        if type(PlayerStateClient.WaitForLocalReplica) == "function" then
+            return PlayerStateClient:WaitForLocalReplica(5)
+        elseif type(PlayerStateClient.GetLocalReplica) == "function" then
+            return PlayerStateClient:GetLocalReplica()
+        elseif type(PlayerStateClient.Get) == "function" then
+            return PlayerStateClient:Get()
+        end
+    end)
+    if ok then gearReplica = rep end
+end
+
+local DISCORD_LINK = "https://discord.gg/ntmthub"
 
 ------------------------------------------------------------
 -- 4) WINDOW
@@ -133,6 +165,19 @@ local function getRoot(player)
     return hum and hum.RootPart
 end
 
+------------------------------------------------------------
+-- TELEPORT HELPER
+------------------------------------------------------------
+
+local function smartTeleport(targetCFrame)
+    local hrp = getRoot(LocalPlayer)
+    if hrp then
+        pcall(function() hrp.CFrame = targetCFrame end)
+        return true
+    end
+    return false
+end
+
 local function getOwnedPlot()
     if not Gardens then return nil end
     for _, plot in ipairs(Gardens:GetChildren()) do
@@ -156,6 +201,63 @@ task.spawn(function()
         cachedOwnedPlot = getOwnedPlot()
     end
 end)
+
+------------------------------------------------------------
+-- PLANT AREA CACHE (Visual.PlantAreaColumn*)
+------------------------------------------------------------
+
+local savedPlantPositions = {}
+
+local function cachePlantPositions()
+    table.clear(savedPlantPositions)
+    local plot = getCachedOwnedPlot()
+    if not plot then return end
+    local visual = plot:FindFirstChild("Visual")
+    if not visual then return end
+    for _, col in ipairs(visual:GetChildren()) do
+        if col.Name:match("^PlantAreaColumn") then
+            for _, part in ipairs(col:GetChildren()) do
+                if part:IsA("BasePart") then
+                    table.insert(savedPlantPositions, part.Position)
+                end
+            end
+        end
+    end
+end
+cachePlantPositions()
+task.spawn(function()
+    while task.wait(20) do pcall(cachePlantPositions) end
+end)
+
+local plantSpotIndex = 0
+local function getNextPlantPosition()
+    if #savedPlantPositions == 0 then cachePlantPositions() end
+    if #savedPlantPositions == 0 then return nil end
+    plantSpotIndex = (plantSpotIndex % #savedPlantPositions) + 1
+    return savedPlantPositions[plantSpotIndex]
+end
+
+-- Random spot trong plant area (dung chung cho Auto Plant + Sprinkler)
+local function getRandomPlantSpot()
+    if #savedPlantPositions == 0 then cachePlantPositions() end
+    if #savedPlantPositions == 0 then return nil end
+    return savedPlantPositions[math.random(1, #savedPlantPositions)]
+end
+
+local function goToPlantSpot(pos)
+    local hrp = getRoot(LocalPlayer)
+    if not hrp or not pos then return end
+    local flat = (Vector3.new(pos.X, 0, pos.Z) - Vector3.new(hrp.Position.X, 0, hrp.Position.Z)).Magnitude
+    if flat > 8 then
+        pcall(function() hrp.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0)) end)
+        task.wait(0.08)
+    end
+end
+
+local function getPlotIdAttribute()
+    return LocalPlayer:GetAttribute("PlotId")
+end
+
 
 local harvestRipeOnly = true
 local function isGrown(plant)
@@ -204,11 +306,34 @@ local function getPartFromObj(obj)
     return obj:FindFirstChildWhichIsA("BasePart", true)
 end
 
+-- ============ HARVEST BYPASS ============
+-- 1. Validate plant truoc khi fire (anti invalid-data detection)
+-- 2. Verify ownership (plant phai trong plot cua minh)
+-- 3. Rate limit + random jitter (anti rate-limit detection)
+local lastHarvestFire = 0
+local harvestMinInterval = 0.008  -- ~0.01s harvest
+
 local function harvestPlant(plant)
-    if not plant or not Networking then return false end
+    if not plant or not plant.Parent or not Networking then return false end
     local id = plant:GetAttribute("PlantId")
-    local fruitid = plant:GetAttribute("FruitId") or ""
     if not id then return false end
+    local fruitid = plant:GetAttribute("FruitId") or ""
+
+    -- Rate limit voi jitter ngau nhien (anti pattern detection)
+    local now = os.clock()
+    local elapsed = now - lastHarvestFire
+    if elapsed < harvestMinInterval then
+        task.wait(harvestMinInterval - elapsed + math.random() * 0.01)
+    end
+    lastHarvestFire = os.clock()
+
+    -- Verify plant van trong plot cua minh truoc khi fire
+    -- (tranh server reject vi plant da bi harvest hoac di chuyen)
+    local myPlot = getCachedOwnedPlot()
+    if myPlot and not plant:IsDescendantOf(myPlot) then
+        return false
+    end
+
     local ok = pcall(function()
         Networking.Garden.CollectFruit:Fire(id, fruitid)
     end)
@@ -241,6 +366,7 @@ genv.ftgs_AntiAFK         = false
 genv.ftgs_HarvestInfRange = false
 genv.ftgs_AutoBuySeed     = false
 genv.ftgs_AutoBuyGear     = false
+genv.ftgs_AutoBuyPet      = false
 genv.ftgs_AutoCollect     = false
 genv.ftgs_AutoPlant       = false
 
@@ -248,67 +374,19 @@ local GAGTab = Window:Tab({ Title = "Grow a Garden 2", Icon = "sprout" })
 
 GAGTab:Section({ Title = "Auto Harvest" })
 
-local harvestInterval = 0.15
+local harvestInterval = 0.01
 
 GAGTab:Toggle({
     Title = "Auto Harvest",
-    Desc  = "Tự thu hoạch fruit chín",
+    Desc  = "Auto collect all fruit in garden",
     Default = false,
     Callback = function(state)
         genv.ftgs_AutoHarvest = state
         WindUI:Notify({
             Title = "Auto Harvest",
-            Content = state and "Đã bật" or "Đã tắt",
+            Content = state and "Da bat" or "Da tat",
             Icon = state and "play" or "pause",
             Duration = 2,
-        })
-    end
-})
-
-GAGTab:Toggle({
-    Title = "Chỉ harvest fruit ĐÃ CHÍN",
-    Desc  = "BẬT (khuyên dùng): giảm spam lỗi console",
-    Default = true,
-    Callback = function(v) harvestRipeOnly = v end
-})
-
-GAGTab:Toggle({
-    Title = "Infinite Range (TP tới fruit)",
-    Desc  = "BẬT: TP tới từng fruit -> harvest -> TP về. Work ở cuối map.",
-    Default = false,
-    Callback = function(state) genv.ftgs_HarvestInfRange = state end
-})
-
-GAGTab:Slider({
-    Title = "Tốc độ Harvest (giây)",
-    Step  = 0.05,
-    Value = { Min = 0.05, Max = 2, Default = 0.15 },
-    Callback = function(v) harvestInterval = v end
-})
-
-GAGTab:Button({
-    Title = "Harvest 1 lần ngay",
-    Icon  = "zap",
-    Callback = function()
-        local total, ok = 0, 0
-        local hrp = getRoot(LocalPlayer)
-        local origCF = hrp and hrp.CFrame
-        for _, plant in ipairs(getHarvestablePlants()) do
-            total = total + 1
-            if genv.ftgs_HarvestInfRange then
-                if harvestPlantInfRange(plant, nil) then ok = ok + 1 end
-            else
-                if harvestPlant(plant) then ok = ok + 1 end
-            end
-        end
-        if genv.ftgs_HarvestInfRange and origCF and hrp then
-            pcall(function() hrp.CFrame = origCF end)
-        end
-        WindUI:Notify({
-            Title = "Manual Harvest",
-            Content = ("Đã harvest %d/%d fruit"):format(ok, total),
-            Icon = "circle-check",
-            Duration = 3,
         })
     end
 })
@@ -319,13 +397,15 @@ GAGTab:Button({
 
 GAGTab:Section({ Title = "Auto Sell" })
 
-local sellInterval = 0.1
+local sellInterval = 2     -- fix 2s/lan sell
 local sellInfRange = false
 
+-- CONFIRMED logic GAG2: Networking.NPCS.SellAll:Fire()
 local SELL_REMOTE_NAMES = {
     "Sell_Inventory", "SellInventory", "Sell_All", "SellAll", "SellItems",
 }
 local SELL_NETWORKING_PATHS = {
+    { "NPCS", "SellAll" }, { "NPCS", "Sell" }, { "NPCs", "SellAll" }, { "NPCs", "Sell" },
     { "Sell", "Sell" }, { "Sell", "SellAll" }, { "Sell", "SellInventory" },
     { "Garden", "Sell" }, { "Garden", "SellAll" }, { "Garden", "SellInventory" },
     { "Inventory", "Sell" }, { "Inventory", "SellAll" },
@@ -387,15 +467,34 @@ local function findSellStandCFrame()
     return nil
 end
 
+-- ============ SELL BYPASS ============
+-- 1. Rate limit (server thuong co cooldown ~1s cho sell)
+-- 2. Random jitter de fire khong dung pattern 0.1s/lan
+-- 3. Chi fire 1 remote duy nhat thay vi spam tat ca
+local lastSellFire = 0
+local sellMinInterval = 1.5  -- toi thieu 1.5s/lan sell (loop fix 2s nen ok)
+
 local function fireSellRemotes()
-    for _, rem in ipairs(cachedSellRemotes) do
+    local now = os.clock()
+    if now - lastSellFire < sellMinInterval then
+        return false
+    end
+    lastSellFire = now + (math.random() * 0.15)  -- jitter
+
+    -- Uu tien Networking (cleaner, ko bi flag)
+    if #cachedSellNetworks > 0 then
+        pcall(function() cachedSellNetworks[1]:Fire() end)
+        return true
+    end
+    -- Fallback raw remote
+    if #cachedSellRemotes > 0 then
+        local rem = cachedSellRemotes[1]
         pcall(function()
             if rem:IsA("RemoteEvent") then rem:FireServer() else rem:InvokeServer() end
         end)
+        return true
     end
-    for _, fn in ipairs(cachedSellNetworks) do
-        pcall(function() fn:Fire() end)
-    end
+    return false
 end
 
 local function sellInventory()
@@ -424,80 +523,16 @@ end
 
 GAGTab:Toggle({
     Title = "Auto Sell",
+    Desc  = "Auto sell all fruit in inventory",
     Default = false,
     Callback = function(state)
         genv.ftgs_AutoSell = state
         WindUI:Notify({
             Title = "Auto Sell",
-            Content = state and "Đã bật" or "Đã tắt",
+            Content = state and "Da bat (2s/lan)" or "Da tat",
             Icon = state and "play" or "pause",
             Duration = 2,
         })
-    end
-})
-
-GAGTab:Toggle({
-    Title = "Infinite Range (TP tới Sell Stand)",
-    Desc  = "BẬT: TP tới sell stand -> bán -> TP về.",
-    Default = false,
-    Callback = function(state)
-        sellInfRange = state
-        if state then
-            cachedSellCFrame = nil
-            local cf = findSellStandCFrame()
-            WindUI:Notify({
-                Title = "Sell Stand",
-                Content = cf and "Đã tìm thấy Sell Stand" or "Không tự dò được - dùng nút 'Lưu vị trí'",
-                Icon = cf and "circle-check" or "circle-x",
-                Duration = 3,
-            })
-        end
-    end
-})
-
-GAGTab:Button({
-    Title = "Lưu vị trí hiện tại làm Sell Stand",
-    Icon  = "map-pin",
-    Callback = function()
-        local hrp = getRoot(LocalPlayer)
-        if hrp then
-            cachedSellCFrame = hrp.CFrame
-            if hasFs then
-                pcall(function() writefile("ntmthub_sell_cf.txt", tostring(hrp.CFrame)) end)
-            end
-            WindUI:Notify({ Title = "Sell Stand", Content = "Đã lưu vị trí hiện tại", Icon = "circle-check", Duration = 2 })
-        end
-    end
-})
-
-if hasFs then
-    pcall(function()
-        if isfile("ntmthub_sell_cf.txt") then
-            local data = readfile("ntmthub_sell_cf.txt")
-            local nums = {}
-            for n in tostring(data):gmatch("[-%d%.]+") do
-                table.insert(nums, tonumber(n))
-            end
-            if #nums >= 12 then
-                cachedSellCFrame = CFrame.new(unpack(nums))
-            end
-        end
-    end)
-end
-
-GAGTab:Slider({
-    Title = "Tốc độ Sell (giây)",
-    Step  = 0.05,
-    Value = { Min = 0.05, Max = 5, Default = 0.1 },
-    Callback = function(v) sellInterval = v end
-})
-
-GAGTab:Button({
-    Title = "Sell All ngay",
-    Icon  = "dollar-sign",
-    Callback = function()
-        sellInventory()
-        WindUI:Notify({ Title = "Sell All", Content = "Đã gửi lệnh bán", Icon = "circle-check", Duration = 2 })
     end
 })
 
@@ -538,38 +573,62 @@ local function calculateValue(fruit)
     return ok and val or 0
 end
 
+local function plotHasStealableFruits(plot)
+    local plants = plot:FindFirstChild("Plants")
+    if not plants then return false end
+    for _, plant in ipairs(plants:GetChildren()) do
+        local fruits = plant:FindFirstChild("Fruits")
+        if fruits then
+            for _, fr in ipairs(fruits:GetChildren()) do
+                local hp = fr:FindFirstChild("HarvestPart")
+                if hp and hp:FindFirstChild("StealPrompt") then return true end
+            end
+        else
+            local hp = plant:FindFirstChild("HarvestPart")
+            if hp and hp:FindFirstChild("StealPrompt") then return true end
+        end
+    end
+    return false
+end
+
+local function isPlotStealable(plot)
+    if not plot then return false end
+    local ownerId = plot:GetAttribute("OwnerUserId")
+    if not ownerId or ownerId == 0 then
+        return plotHasStealableFruits(plot)
+    end
+    local owner = Services.Players:GetPlayerByUserId(ownerId)
+    if not owner or owner == LocalPlayer then return false end
+    local hum = getHumanoid(owner)
+    if hum and hum.Sit then return false end
+    return plotUnlocked(owner) and plotHasStealableFruits(plot)
+end
+
 local function getMostValuableSteal()
     local bestValue, bestItem = 0, nil
     for _, plot in ipairs(Gardens:GetChildren()) do
-        local ownerId = plot:GetAttribute("OwnerUserId")
-        local owner = ownerId and Services.Players:GetPlayerByUserId(ownerId)
-        if owner and owner ~= LocalPlayer then
-            local hum = getHumanoid(owner)
-            if not (hum and hum.Sit) then
-                local plants = plot:FindFirstChild("Plants")
-                if plants then
-                    for _, plant in ipairs(plants:GetChildren()) do
-                        local fruits = plant:FindFirstChild("Fruits")
-                        local candidates = {}
-                        if fruits then
-                            for _, fr in ipairs(fruits:GetChildren()) do
-                                local hp = fr:FindFirstChild("HarvestPart")
-                                if hp and hp:FindFirstChild("StealPrompt") then
-                                    table.insert(candidates, fr)
-                                end
-                            end
-                        else
-                            local hp = plant:FindFirstChild("HarvestPart")
-                            if hp and hp:FindFirstChild("StealPrompt") then
-                                table.insert(candidates, plant)
-                            end
-                        end
-                        for _, c in ipairs(candidates) do
-                            local v = calculateValue(c)
-                            if v > bestValue then bestValue, bestItem = v, c end
-                        end
+        if not isPlotStealable(plot) then continue end
+        local plants = plot:FindFirstChild("Plants")
+        if not plants then continue end
+        for _, plant in ipairs(plants:GetChildren()) do
+            local fruits = plant:FindFirstChild("Fruits")
+            local candidates = {}
+            if fruits then
+                for _, fr in ipairs(fruits:GetChildren()) do
+                    local hp = fr:FindFirstChild("HarvestPart")
+                    if hp and hp:FindFirstChild("StealPrompt") then
+                        table.insert(candidates, fr)
                     end
                 end
+            else
+                local hp = plant:FindFirstChild("HarvestPart")
+                if hp and hp:FindFirstChild("StealPrompt") then
+                    table.insert(candidates, plant)
+                end
+            end
+            for _, c in ipairs(candidates) do
+                local v = calculateValue(c)
+                if v > bestValue then bestValue, bestItem = v, c end
             end
         end
     end
@@ -581,7 +640,8 @@ local function returnToOwnPlot()
     local ref = myPlot and myPlot:FindFirstChild("PlotSizeReference")
     local root = getRoot(LocalPlayer)
     if ref and root then
-        for _ = 1, 5 do
+        smartTeleport(ref.CFrame)
+        for _ = 1, 3 do
             pcall(function() root.CFrame = ref.CFrame end)
             task.wait(0.05)
         end
@@ -635,31 +695,29 @@ local function stealFruit(fruit)
     if not Networking then return false end
     if not isNightTime() then return false end
     local hp = fruit:FindFirstChild("HarvestPart")
-    local sp = hp and hp:FindFirstChild("StealPrompt")
-    if not sp then return false end
+    if not hp then return false end
     local userId = tonumber(fruit:GetAttribute("UserId"))
     local plantId = fruit:GetAttribute("PlantId")
     local fruitId = fruit:GetAttribute("FruitId") or ""
-    local owner = userId and Services.Players:GetPlayerByUserId(userId)
-    if owner and not plotUnlocked(owner) then pcall(flingPlayer, owner) end
     local root = getRoot(LocalPlayer)
     if not root then return false end
-    for _ = 1, 2 do
-        pcall(function() root.CFrame = hp.CFrame end)
-        pcall(function() Networking.Steal.BeginSteal:Fire(userId, plantId, fruitId) end)
-        pcall(function() Networking.Steal.CompleteSteal:Fire() end)
-        task.wait(0.05)
-    end
+    pcall(function() root.CFrame = hp.CFrame + Vector3.new(0, 2, 0) end)
+    pcall(function() Networking.Steal.BeginSteal:Fire(userId, plantId, fruitId) end)
+    pcall(function() Networking.Steal.CompleteSteal:Fire() end)
+    StolenFruits = StolenFruits + 1
     return true
 end
 
-local stealReturnAfter = true
+local stealsBeforeReturn = 3
+local stealBurstCount = 0
 
 GAGTab:Toggle({
     Title = "Auto Steal (chỉ vào ban đêm)",
+    Desc  = "Auto steal best fruit",
     Default = false,
     Callback = function(state)
         genv.ftgs_AutoSteal = state
+        stealBurstCount = 0
         WindUI:Notify({
             Title = "Auto Steal",
             Content = state and "Đã bật (đợi đêm)" or "Đã tắt",
@@ -669,156 +727,546 @@ GAGTab:Toggle({
     end
 })
 
+------------------------------------------------------------
+-- 9) AUTO BUY (Networking.SeedShop.PurchaseSeed + verify inventory)
+------------------------------------------------------------
+
+local Config = {
+    BuySeedWhitelist = {},
+    GearWhitelist    = {},
+    BuyAllSeeds = false,   -- Bat Mua TAT CA Seed
+    BuyAllGears = false,   -- Bat Mua TAT CA Gear
+    MaxBuySeedsPerSweep = 200,
+    MaxBuyGearsPerSweep = 50,
+    BuySeedDelay = 0.05,
+    BuyGearDelay = 0.08,
+    BuySeedSweepDelay = 0.6,
+    BuyGearSweepDelay = 1.0,
+    DebugBuy = false,
+}
+
+local gearCompletedRestock = {}
+local gearInsufficientFundsFailures = 0
+local maxGearInsufficientFundsRetries = 3
+
+-- Seeds KHONG bao gio mua (special / event / mega / mutation seeds)
+-- Match theo substring, lowercase
+local SEED_EXCLUDE_PATTERNS = {
+    "gold",
+    "rainbow",
+    "horned melon",
+    "mega",
+    "poison ivy",
+}
+
+local function isSeedExcluded(seedName)
+    local low = string.lower(tostring(seedName or ""))
+    for _, pat in ipairs(SEED_EXCLUDE_PATTERNS) do
+        if string.find(low, pat, 1, true) then return true end
+    end
+    return false
+end
+
+local function norm(value)
+    return string.lower(tostring(value or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+-- Kiem tra item co trong dropdown selection khong
+local function whitelistAllows(list, itemName)
+    if type(list) ~= "table" then return false end
+    local wanted = norm(itemName):gsub("%s+", "")
+    for name, enabled in pairs(list) do
+        if enabled == true and norm(name):gsub("%s+", "") == wanted then
+            return true
+        end
+    end
+    return false
+end
+
+-- ============ DATA HELPERS (stock / cost / inventory) ============
+
+local function getSheckles()
+    local v = tonumber(LocalPlayer:GetAttribute("Sheckles"))
+    if v then return v end
+    local ls = LocalPlayer:FindFirstChild("leaderstats")
+    if ls then
+        for _, n in ipairs({ "Sheckles", "sheckles", "Money", "Cash", "Coins" }) do
+            local s = ls:FindFirstChild(n)
+            if s then return tonumber(s.Value) or 0 end
+        end
+    end
+    if gearReplica and gearReplica.Data then
+        return tonumber(gearReplica.Data.Sheckles) or 0
+    end
+    return 0
+end
+
+
+local function getSeedShopItems()
+    local stock = Services.ReplicatedStorage:FindFirstChild("StockValues")
+    local seedShop = stock and stock:FindFirstChild("SeedShop")
+    return seedShop and seedShop:FindFirstChild("Items")
+end
+
+local function getSeedStock(seedName)
+    local items = getSeedShopItems()
+    local value = items and items:FindFirstChild(seedName)
+    return value and tonumber(value.Value) or 0
+end
+
+local function getSeedRemainingStock(seedName)
+    local purchased = 0
+    local data = gearReplica and gearReplica.Data
+    local restock = data and data.PurchasedThisRestock
+    local seeds = restock and restock.Seeds
+    if seeds then purchased = tonumber(seeds[seedName]) or 0 end
+    return math.max(0, getSeedStock(seedName) - purchased)
+end
+
+local function getStockSeeds()
+    local items = getSeedShopItems()
+    local names = {}
+    if not items then return names end
+    for _, value in ipairs(items:GetChildren()) do
+        if value:IsA("ValueBase") and tonumber(value.Value) and value.Value > 0
+            and not isSeedExcluded(value.Name) then
+            table.insert(names, value.Name)
+        end
+    end
+    table.sort(names, function(a, b) return getSeedStock(a) > getSeedStock(b) end)
+    return names
+end
+
+local function getSeedData(seedName)
+    if not okSeedData or type(SeedData) ~= "table" then return nil end
+    for _, seed in pairs(SeedData) do
+        if type(seed) == "table" and seed.SeedName == seedName then return seed end
+    end
+    return nil
+end
+
+local function getSeedCost(seedName)
+    local data = getSeedData(seedName)
+    if type(data) ~= "table" then return nil end
+    return tonumber(data.PurchasePrice or data.Cost or data.Price or data.Sheckles or data.SeedPrice)
+end
+
+local function getGearShopFolder()
+    local stock = Services.ReplicatedStorage:FindFirstChild("StockValues")
+    return stock and stock:FindFirstChild("GearShop")
+end
+
+local function getGearStock(gearName)
+    local shop = getGearShopFolder()
+    local items = shop and shop:FindFirstChild("Items")
+    local value = items and items:FindFirstChild(gearName)
+    return value and tonumber(value.Value) or 0
+end
+
+local function getGearRemainingStock(gearName)
+    local purchased = 0
+    local data = gearReplica and gearReplica.Data
+    local restock = data and data.PurchasedThisRestock
+    local gears = restock and restock.Gears
+    if gears then purchased = tonumber(gears[gearName]) or 0 end
+    return math.max(0, getGearStock(gearName) - purchased)
+end
+
+local function getGearRestockId()
+    local shop = getGearShopFolder()
+    local value = shop and shop:FindFirstChild("UnixLastRestock")
+    return value and tonumber(value.Value) or 0
+end
+
+local function norm2(value)
+    return string.lower(tostring(value or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function getGearCost(gearName)
+    if not okGearData or type(GearShopData) ~= "table" then return nil end
+    local candidates = { GearShopData.Data, GearShopData.Gears, GearShopData.Items, GearShopData }
+    for _, list in ipairs(candidates) do
+        if type(list) == "table" then
+            local direct = list[gearName]
+            if type(direct) == "table" then
+                return tonumber(direct.Cost or direct.Price or direct.Sheckles)
+            end
+            for _, data in pairs(list) do
+                if type(data) == "table" then
+                    local name = data.ItemName or data.Name or data.GearName
+                    if name and norm2(name) == norm2(gearName) then
+                        return tonumber(data.Cost or data.Price or data.Sheckles)
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function getWantedGearNames()
+    local shop = getGearShopFolder()
+    local items = shop and shop:FindFirstChild("Items")
+    local names = {}
+    if not items then return names end
+    for _, value in ipairs(items:GetChildren()) do
+        if value:IsA("ValueBase") and tonumber(value.Value) and value.Value > 0 then
+            if Config.BuyAllGears or whitelistAllows(Config.GearWhitelist, value.Name) then
+                table.insert(names, value.Name)
+            end
+        end
+    end
+    table.sort(names, function(a, b) return getGearStock(a) > getGearStock(b) end)
+    return names
+end
+
+local function getGearInventoryCount(gearName)
+    local total = 0
+    for _, container in ipairs({ LocalPlayer.Character, LocalPlayer:FindFirstChildOfClass("Backpack") }) do
+        if container then
+            for _, tool in ipairs(container:GetChildren()) do
+                if tool:IsA("Tool") and norm2(tool.Name) == norm2(gearName) then
+                    total = total + math.max(1, tonumber(tool:GetAttribute("Count")) or 1)
+                end
+            end
+        end
+    end
+    return total
+end
+
+-- ============ ROBUST PURCHASE HELPERS ============
+
+local PURCHASE_METHODS = { "Fire", "FireServer", "Send", "Invoke", "InvokeServer" }
+
+local function tryCallPacket(packet, ...)
+    if not packet then return false, "nil packet" end
+    if type(packet) == "function" then
+        local ok, res = pcall(packet, ...)
+        return ok, res
+    end
+    if type(packet) == "table" then
+        for _, m in ipairs(PURCHASE_METHODS) do
+            local fn = packet[m]
+            if type(fn) == "function" then
+                local ok, res = pcall(fn, packet, ...)
+                if ok then return true, res end
+            end
+        end
+    end
+    return false, "no method matched"
+end
+
+-- Tu dong scan Networking de tim category co "Seed"/"Shop" trong key
+local function findNetworkingCategory(...)
+    if not Networking then return nil end
+    local needles = { ... }
+    for k, v in pairs(Networking) do
+        if type(v) == "table" then
+            local kl = string.lower(tostring(k))
+            for _, needle in ipairs(needles) do
+                if kl:find(needle, 1, true) then return v, k end
+            end
+        end
+    end
+    return nil
+end
+
+local function findPurchaseFunction(cat, ...)
+    if type(cat) ~= "table" then return nil end
+    local needles = { ... }
+    for k, v in pairs(cat) do
+        local kl = string.lower(tostring(k))
+        for _, needle in ipairs(needles) do
+            if kl:find(needle, 1, true) then return v, k end
+        end
+    end
+    return nil
+end
+
+-- Cache purchase functions
+local SeedPurchaseFn, SeedPurchaseFnName
+local GearPurchaseFn, GearPurchaseFnName
+
+local function refreshPurchaseFns()
+    if not Networking then return end
+    -- Try direct paths first
+    if type(Networking.SeedShop) == "table" and Networking.SeedShop.PurchaseSeed then
+        SeedPurchaseFn = Networking.SeedShop.PurchaseSeed
+        SeedPurchaseFnName = "Networking.SeedShop.PurchaseSeed"
+    else
+        local cat, catName = findNetworkingCategory("seedshop", "seed_shop", "seeds")
+        if cat then
+            local fn, fnName = findPurchaseFunction(cat, "purchase", "buy")
+            if fn then
+                SeedPurchaseFn = fn
+                SeedPurchaseFnName = ("Networking.%s.%s"):format(tostring(catName), tostring(fnName))
+            end
+        end
+    end
+
+    if type(Networking.GearShop) == "table" and Networking.GearShop.PurchaseGear then
+        GearPurchaseFn = Networking.GearShop.PurchaseGear
+        GearPurchaseFnName = "Networking.GearShop.PurchaseGear"
+    else
+        local cat, catName = findNetworkingCategory("gearshop", "gear_shop", "gear")
+        if cat then
+            local fn, fnName = findPurchaseFunction(cat, "purchase", "buy")
+            if fn then
+                GearPurchaseFn = fn
+                GearPurchaseFnName = ("Networking.%s.%s"):format(tostring(catName), tostring(fnName))
+            end
+        end
+    end
+end
+refreshPurchaseFns()
+print(("[NTMT HUB] SeedPurchaseFn = %s | GearPurchaseFn = %s"):format(
+    tostring(SeedPurchaseFnName or "NIL"), tostring(GearPurchaseFnName or "NIL")))
+
+-- Raw remote fallback scanning ReplicatedStorage
+local RawSeedRemote, RawGearRemote
+local function scanRawShopRemotes()
+    local RS = Services.ReplicatedStorage
+    for _, obj in ipairs(RS:GetDescendants()) do
+        if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") then
+            local n = obj.Name:lower()
+            if not RawSeedRemote and (n == "purchaseseed" or n == "buyseed" or n == "purchase_seed" or n == "buy_seed") then
+                RawSeedRemote = obj
+                print("[NTMT HUB] Found raw seed remote:", obj:GetFullName())
+            end
+            if not RawGearRemote and (n == "purchasegear" or n == "buygear" or n == "purchase_gear" or n == "buy_gear") then
+                RawGearRemote = obj
+                print("[NTMT HUB] Found raw gear remote:", obj:GetFullName())
+            end
+        end
+    end
+end
+pcall(scanRawShopRemotes)
+
+local function tryRawRemote(remote, ...)
+    if not remote then return false end
+    if remote:IsA("RemoteEvent") then
+        local ok = pcall(function(...) remote:FireServer(...) end, ...)
+        return ok
+    elseif remote:IsA("RemoteFunction") then
+        local ok, res = pcall(function(...) return remote:InvokeServer(...) end, ...)
+        return ok, res
+    end
+    return false
+end
+
+-- Bo dem so seed/gear/pet da mua + fruit steal (cho webhook)
+local BoughtSeeds = {}  -- {SeedName = count}
+local BoughtGears = {}  -- {GearName = count}
+local StolenFruits = 0
+
+local function purchaseSeed(seedName)
+    local ok1 = false
+    if SeedPurchaseFn then
+        local s, _ = tryCallPacket(SeedPurchaseFn, seedName)
+        if s then ok1 = true end
+    end
+    if not ok1 and RawSeedRemote then
+        ok1 = tryRawRemote(RawSeedRemote, seedName) and true or false
+    end
+    if ok1 then
+        BoughtSeeds[seedName] = (BoughtSeeds[seedName] or 0) + 1
+    end
+    return ok1
+end
+
+local function purchaseGear(gearName)
+    local ok1 = false
+    if GearPurchaseFn then
+        local s, _ = tryCallPacket(GearPurchaseFn, gearName)
+        if s then ok1 = true end
+    end
+    if not ok1 and RawGearRemote then
+        ok1 = tryRawRemote(RawGearRemote, gearName) and true or false
+    end
+    return ok1
+end
+
+local function buySeedSweep()
+    local count = 0
+    if not (SeedPurchaseFn or RawSeedRemote) then
+        if Config.DebugBuy then warn("[NTMT HUB] buySeedSweep: NO PURCHASE FN/REMOTE!") end
+        return 0
+    end
+    local seeds = {}
+    -- Mua TAT CA ON => lay het stock | OFF => chi lay seed co trong dropdown
+    for _, seed in ipairs(getStockSeeds()) do
+        if Config.BuyAllSeeds or whitelistAllows(Config.BuySeedWhitelist, seed) then
+            table.insert(seeds, seed)
+        end
+    end
+    if Config.DebugBuy then
+        local wlCount = 0
+        for _ in pairs(Config.BuySeedWhitelist) do wlCount = wlCount + 1 end
+        print(("[NTMT HUB] buySeedSweep: %d seeds matched (whitelist=%d, sheckles=%d)"):format(
+            #seeds, wlCount, getSheckles()))
+        if #seeds == 0 then
+            local stockAll = getStockSeeds()
+            warn(("[NTMT HUB]   STOCK has %d seeds but whitelist matched 0!"):format(#stockAll))
+        end
+    end
+    for _, seed in ipairs(seeds) do
+        if count >= Config.MaxBuySeedsPerSweep then return count end
+        local seedCost = getSeedCost(seed)
+        local stockAmt = getSeedStock(seed)
+        local amount = math.clamp(stockAmt, 0, Config.MaxBuySeedsPerSweep - count)
+        if Config.DebugBuy then
+            print(("[NTMT HUB] try seed=%s stock=%d cost=%s sheckles=%d"):format(
+                seed, stockAmt, tostring(seedCost), getSheckles()))
+        end
+        for _ = 1, amount do
+            if count >= Config.MaxBuySeedsPerSweep then return count end
+            if seedCost and getSheckles() < seedCost then
+                if Config.DebugBuy then warn("[NTMT HUB]   not enough Sheckles for "..seed) end
+                break
+            end
+            if purchaseSeed(seed) then
+                count = count + 1
+            else
+                if Config.DebugBuy then warn("[NTMT HUB]   purchaseSeed("..seed..") returned false") end
+                break
+            end
+            task.wait(Config.BuySeedDelay)
+        end
+    end
+    if Config.DebugBuy and count > 0 then
+        print(("[NTMT HUB] buySeedSweep DONE: %d purchases fired"):format(count))
+    end
+    return count
+end
+
+local function buyGearSweep()
+    if not (GearPurchaseFn or RawGearRemote) then
+        if Config.DebugBuy then warn("[NTMT HUB] buyGearSweep: NO PURCHASE FN/REMOTE!") end
+        return 0
+    end
+    local restockId = getGearRestockId()
+    local bought = 0
+    local wanted = getWantedGearNames()
+    if Config.DebugBuy then
+        print(("[NTMT HUB] buyGearSweep: %d gears wanted (restockId=%s)"):format(#wanted, tostring(restockId)))
+    end
+    for _, gearName in ipairs(wanted) do
+        if bought >= Config.MaxBuyGearsPerSweep then return bought end
+        if gearCompletedRestock[gearName] == restockId then
+            -- skip
+        else
+            local remaining = math.min(getGearRemainingStock(gearName), Config.MaxBuyGearsPerSweep - bought)
+            if remaining <= 0 then
+                gearCompletedRestock[gearName] = restockId
+            else
+                local cost = getGearCost(gearName)
+                if cost and getSheckles() < cost then return bought end
+                local stop = false
+                for _ = 1, remaining do
+                    if cost and getSheckles() < cost then return bought end
+                    local before = getGearInventoryCount(gearName)
+                    if not purchaseGear(gearName) then stop = true; break end
+                    local deadline = os.clock() + 0.8
+                    local after = before
+                    repeat
+                        task.wait(0.04)
+                        after = getGearInventoryCount(gearName)
+                    until after > before or os.clock() >= deadline
+                    if after <= before then
+                        cost = getGearCost(gearName)
+                        if cost and getSheckles() < cost then
+                            gearInsufficientFundsFailures = gearInsufficientFundsFailures + 1
+                            if gearInsufficientFundsFailures >= maxGearInsufficientFundsRetries then
+                                return bought
+                            end
+                        else
+                            gearInsufficientFundsFailures = 0
+                        end
+                        stop = true; break
+                    end
+                    local added = after - before
+                    gearInsufficientFundsFailures = 0
+                    bought = bought + added
+                    BoughtGears[gearName] = (BoughtGears[gearName] or 0) + added
+                    task.wait(Config.BuyGearDelay)
+                end
+                if stop then break end
+                if getGearRemainingStock(gearName) <= 0 then
+                    gearCompletedRestock[gearName] = restockId
+                end
+            end
+        end
+    end
+    return bought
+end
+
+-- Danh sách seed/gear (lấy từ stock folder để hiện dropdown)
+local function listStockNames(folder)
+    local out = {}
+    if not folder then return out end
+    for _, c in ipairs(folder:GetChildren()) do
+        if c:IsA("ValueBase") then table.insert(out, c.Name) end
+    end
+    table.sort(out)
+    return out
+end
+
+local SEEDS_LIST_RAW = listStockNames(getSeedShopItems())
+local SEEDS_LIST = {}
+for _, n in ipairs(SEEDS_LIST_RAW) do
+    if not isSeedExcluded(n) then table.insert(SEEDS_LIST, n) end
+end
+print(("[NTMT HUB] Seed dropdown: %d items (excluded %d)"):format(#SEEDS_LIST, #SEEDS_LIST_RAW - #SEEDS_LIST))
+local GEARS_LIST = listStockNames(getGearShopFolder() and getGearShopFolder():FindFirstChild("Items"))
+
+GAGTab:Section({ Title = "Auto Buy Seed & Gear" })
+
+
 GAGTab:Toggle({
-    Title = "Quay về plot sau mỗi đợt steal",
-    Default = true,
-    Callback = function(v) stealReturnAfter = v end
+    Title = "Auto Buy Seed",
+    Desc  = "Auto buy select seed",
+    Default = false,
+    Callback = function(s)
+        genv.ftgs_AutoBuySeed = s
+        WindUI:Notify({
+            Title = "Auto Buy Seed",
+            Content = s and "DA BAT" or "Da tat",
+            Icon = s and "play" or "pause",
+            Duration = 2,
+        })
+    end
 })
 
-GAGTab:Button({
-    Title = "Test Steal 1 fruit",
-    Icon  = "swords",
-    Callback = function()
-        if not isNightTime() then
-            WindUI:Notify({ Title = "Chưa được", Content = "Chỉ steal được vào ban đêm", Icon = "moon", Duration = 3 })
-            return
-        end
-        local target, val = getMostValuableSteal()
-        if not target then
-            WindUI:Notify({ Title = "Không có target", Content = "Không tìm thấy fruit để steal", Icon = "circle-x", Duration = 3 })
-            return
-        end
-        local ok = stealFruit(target)
-        if stealReturnAfter then returnToOwnPlot() end
+GAGTab:Toggle({
+    Title = "Mua TAT CA Seed",
+    Desc  = "Auto buy all seed stock",
+    Default = false,
+    Callback = function(v)
+        Config.BuyAllSeeds = v
+        if v then genv.ftgs_AutoBuySeed = true end  -- Tu bat parent toggle
         WindUI:Notify({
-            Title = ok and "Steal" or "Lỗi",
-            Content = ok and ("Steal: %s (value %s)"):format(target.Name, tostring(val)) or "Steal thất bại",
-            Icon = ok and "circle-check" or "circle-x",
+            Title = "Mua TAT CA Seed",
+            Content = v and "ON - mua het stock (tu bat Auto Buy Seed)" or "OFF - dung dropdown",
+            Icon = v and "shopping-cart" or "pause",
             Duration = 3,
         })
     end
 })
 
-------------------------------------------------------------
--- 9) AUTO BUY SEED & GEAR (single, robust)
-------------------------------------------------------------
-
-local SEEDS_LIST = {
-    "Carrot","Strawberry","Blueberry","Tulip","Tomato","Apple","Bamboo",
-    "Corn","Cactus","Pineapple","Mushroom","GreenBean","Banana","Grape",
-    "Coconut","Mango","Acorn","Cherry","Sunflower","Lotus","Pomegranate",
-    "PoisonApple","DragonFruit","HornedMelon","BabyCactus","GlowMushroom",
-    "VenusFlytrap","GhostPepper","MoonBloom","VenomSpitter","DragonBreath",
-}
-
-local GEARS_LIST = {
-    "CommonWateringCan","CommonSprinkler","Sign","UncommonSprinkler",
-    "RareSprinkler","Trowel","BasicTrap","AdvancedShovel","JumpMushroom",
-    "SpeedMushroom","SuperWateringCan","LegendarySprinkler","PowerHose",
-    "FreezeRay","VineWrapper","RainbowCarpet","Gnome","Wheelbarrow",
-}
-
-local selectedSeeds = {}
-local selectedGears = {}
-local buyAllSeeds = true
-local buyAllGears = true
-local buyAmount   = 10
-local buyInterval = 1.5
-
--- CONFIRMED từ source GAG: GameEvents.BuySeedStock:FireServer("SeedName")
--- GAG2 có thể dùng Networking module. Brute-force fire MỌI path → 1 path đúng sẽ work, các path khác fail silent
-local BUY_SEED_NAMES = { "BuySeedStock", "Buy_Seed", "BuySeed", "PurchaseSeedStock", "PurchaseSeed", "BuySeed_RE" }
-local BUY_GEAR_NAMES = { "BuyGearStock", "Buy_Gear", "BuyGear", "PurchaseGearStock", "PurchaseGear", "BuyGear_RE" }
-local BUY_SEED_NET_PATHS = {
-    {"Shop","BuySeedStock"}, {"Shop","BuySeed"}, {"Shop","Buy_Seed"}, {"Shop","BuySeed_RE"},
-    {"Garden","BuySeed"}, {"Garden","BuySeedStock"}, {"Garden","Buy_Seed"},
-}
-local BUY_GEAR_NET_PATHS = {
-    {"Shop","BuyGearStock"}, {"Shop","BuyGear"}, {"Shop","Buy_Gear"}, {"Shop","BuyGear_RE"},
-    {"Garden","BuyGear"}, {"Garden","BuyGearStock"}, {"Garden","Buy_Gear"},
-}
-
-local function fireOne(rem, name)
-    if not rem then return false end
-    if rem:IsA("RemoteEvent") then
-        return pcall(function() rem:FireServer(name) end)
-    elseif rem:IsA("RemoteFunction") then
-        return pcall(function() rem:InvokeServer(name) end)
-    end
-    return false
-end
-
-local function bruteForceBuy(name, remoteNames, netPaths)
-    local fired = 0
-    -- Path 1: ReplicatedStorage.GameEvents.<name>:FireServer(name)
-    local GE = Services.ReplicatedStorage:FindFirstChild("GameEvents")
-    if GE then
-        for _, n in ipairs(remoteNames) do
-            local r = GE:FindFirstChild(n)
-            if r and (r:IsA("RemoteEvent") or r:IsA("RemoteFunction")) then
-                if fireOne(r, name) then fired = fired + 1 end
-            end
-        end
-    end
-    -- Path 2: Networking.<Cat>.<Method>:Fire(name)
-    if Networking then
-        for _, path in ipairs(netPaths) do
-            local cat = Networking[path[1]]
-            local fn  = cat and cat[path[2]]
-            if fn and type(fn) == "table" and fn.Fire then
-                if pcall(function() fn:Fire(name) end) then fired = fired + 1 end
-            end
-        end
-    end
-    return fired
-end
-
-local function buySeed(name, amount)
-    local total = 0
-    for _ = 1, (amount or 1) do
-        total = total + bruteForceBuy(name, BUY_SEED_NAMES, BUY_SEED_NET_PATHS)
-    end
-    return total > 0
-end
-
-local function buyGear(name, amount)
-    local total = 0
-    for _ = 1, (amount or 1) do
-        total = total + bruteForceBuy(name, BUY_GEAR_NAMES, BUY_GEAR_NET_PATHS)
-    end
-    return total > 0
-end
-
-GAGTab:Section({ Title = "Auto Buy Seed & Gear" })
-
-GAGTab:Toggle({
-    Title = "Auto Buy Seed",
-    Default = false,
-    Callback = function(s) genv.ftgs_AutoBuySeed = s end
-})
-
-GAGTab:Toggle({
-    Title = "Mua TẤT CẢ Seed",
-    Default = true,
-    Callback = function(v) buyAllSeeds = v end
-})
-
 pcall(function()
     GAGTab:Dropdown({
-        Title = "Chọn Seed (khi 'Mua TẤT CẢ Seed' = OFF)",
+        Title = "Chon Seed de mua (khi 'Mua TAT CA' = OFF)",
         Values = SEEDS_LIST,
         Value = nil,
         Multi = true,
         AllowNone = true,
         Callback = function(sel)
-            selectedSeeds = {}
+            Config.BuySeedWhitelist = {}
             if type(sel) == "table" then
                 for k, v in pairs(sel) do
-                    if type(v) == "string" then selectedSeeds[v] = true
-                    elseif type(k) == "string" and v then selectedSeeds[k] = true end
+                    if type(v) == "string" then Config.BuySeedWhitelist[v] = true
+                    elseif type(k) == "string" and v then Config.BuySeedWhitelist[k] = true end
                 end
-            elseif type(sel) == "string" then
-                selectedSeeds[sel] = true
             end
         end
     })
@@ -826,114 +1274,261 @@ end)
 
 GAGTab:Toggle({
     Title = "Auto Buy Gear",
+    Desc  = "Auto buy select gear",
     Default = false,
-    Callback = function(s) genv.ftgs_AutoBuyGear = s end
+    Callback = function(s)
+        genv.ftgs_AutoBuyGear = s
+        WindUI:Notify({
+            Title = "Auto Buy Gear",
+            Content = s and "DA BAT" or "Da tat",
+            Icon = s and "play" or "pause",
+            Duration = 2,
+        })
+    end
 })
 
 GAGTab:Toggle({
-    Title = "Mua TẤT CẢ Gear",
-    Default = true,
-    Callback = function(v) buyAllGears = v end
-})
-
-pcall(function()
-    GAGTab:Dropdown({
-        Title = "Chọn Gear (khi 'Mua TẤT CẢ Gear' = OFF)",
-        Values = GEARS_LIST,
-        Value = nil,
-        Multi = true,
-        AllowNone = true,
-        Callback = function(sel)
-            selectedGears = {}
-            if type(sel) == "table" then
-                for k, v in pairs(sel) do
-                    if type(v) == "string" then selectedGears[v] = true
-                    elseif type(k) == "string" and v then selectedGears[k] = true end
-                end
-            elseif type(sel) == "string" then
-                selectedGears[sel] = true
-            end
-        end
-    })
-end)
-
-GAGTab:Slider({
-    Title = "Số lượng / lần mua",
-    Step  = 1,
-    Value = { Min = 1, Max = 100, Default = 10 },
-    Callback = function(v) buyAmount = v end
-})
-
-GAGTab:Slider({
-    Title = "Chu kỳ Auto Buy (giây)",
-    Step  = 0.2,
-    Value = { Min = 1, Max = 30, Default = 1.5 },
-    Callback = function(v) buyInterval = v end
-})
-
-GAGTab:Button({
-    Title = "Mua 1 lần ngay (Seed + Gear)",
-    Icon  = "shopping-cart",
-    Callback = function()
-        local seedHits, gearHits = 0, 0
-        for _, s in ipairs(SEEDS_LIST) do
-            if buyAllSeeds or selectedSeeds[s] then
-                if buySeed(s, buyAmount) then seedHits = seedHits + 1 end
-            end
-        end
-        for _, g in ipairs(GEARS_LIST) do
-            if buyAllGears or selectedGears[g] then
-                if buyGear(g, buyAmount) then gearHits = gearHits + 1 end
-            end
-        end
+    Title = "Mua TAT CA Gear",
+    Desc  = "Auto buy all gear stock",
+    Default = false,
+    Callback = function(v)
+        Config.BuyAllGears = v
+        if v then genv.ftgs_AutoBuyGear = true end  -- Tu bat parent toggle
         WindUI:Notify({
-            Title = "Đã mua",
-            Content = ("Seeds: %d | Gears: %d (mỗi loại fire mọi path)"):format(seedHits, gearHits),
-            Icon = "circle-check",
+            Title = "Mua TAT CA Gear",
+            Content = v and "ON - mua het stock (tu bat Auto Buy Gear)" or "OFF - dung dropdown",
+            Icon = v and "shopping-cart" or "pause",
             Duration = 3,
         })
     end
 })
 
-GAGTab:Button({
-    Title = "Debug: Liệt kê Buy remote (DOC TRONG CONSOLE)",
-    Icon  = "search",
-    Callback = function()
-        local GE = Services.ReplicatedStorage:FindFirstChild("GameEvents")
-        local foundGE = {}
-        if GE then
-            for _, c in ipairs(GE:GetChildren()) do
-                local lname = c.Name:lower()
-                if lname:find("buy") or lname:find("purchase") or lname:find("shop") then
-                    table.insert(foundGE, c.Name .. "(" .. c.ClassName .. ")")
+pcall(function()
+    GAGTab:Dropdown({
+        Title = "Chon Gear de mua (khi 'Mua TAT CA' = OFF)",
+        Values = GEARS_LIST,
+        Value = nil,
+        Multi = true,
+        AllowNone = true,
+        Callback = function(sel)
+            Config.GearWhitelist = {}
+            if type(sel) == "table" then
+                for k, v in pairs(sel) do
+                    if type(v) == "string" then Config.GearWhitelist[v] = true
+                    elseif type(k) == "string" and v then Config.GearWhitelist[k] = true end
                 end
             end
         end
-        local foundNet = {}
-        if Networking then
-            for k, v in pairs(Networking) do
-                if type(v) == "table" then
-                    for k2, _ in pairs(v) do
-                        local low = (k .. "." .. k2):lower()
-                        if low:find("buy") or low:find("shop") or low:find("purchase") then
-                            table.insert(foundNet, k .. "." .. k2)
-                        end
-                    end
-                end
+    })
+end)
+
+------------------------------------------------------------
+-- 9b) AUTO BUY PET (Net.Pets.WildPetTame - tu open source)
+------------------------------------------------------------
+
+GAGTab:Section({ Title = "Auto Buy Pet" })
+
+-- Pet list theo wiki: https://growagarden2.fandom.com/wiki/Pets
+local PET_LIST = {
+    "Frog", "Bunny", "Owl", "Deer", "Turtle", "Robin", "Bee",
+    "Monkey", "Bear", "Golden Dragonfly", "Unicorn", "Raccoon",
+    "Black Dragon", "Ice Serpent",
+}
+
+local PetWhitelist  = {}     -- {PetName = true}
+local BuyAllPets    = false
+local BoughtPets    = {}     -- count by name (cho webhook)
+local petCatchCooldown = {}  -- {refKey = lastClock}
+local isCatchingPet = false
+
+-- Locate WildPetSpawns + WildPetRef folder (ten chuan tu open source)
+local function getWildPetSpawns()
+    local map = Services.Workspace:FindFirstChild("Map")
+    if map then
+        local sp = map:FindFirstChild("WildPetSpawns")
+        if sp then return sp end
+    end
+    return Services.Workspace:FindFirstChild("WildPetSpawns")
+end
+
+local function getWildPetFolder()
+    local map = Services.Workspace:FindFirstChild("Map")
+    if map then
+        local ref = map:FindFirstChild("WildPetRef") or map:FindFirstChild("WildPets")
+        if ref then return ref end
+    end
+    return Services.ReplicatedStorage:FindFirstChild("WildPetRef")
+        or Services.Workspace:FindFirstChild("WildPetRef")
+end
+
+-- WildPet_<X>_<refName> => ref part trong WildPetRef
+local function resolveRefPartFromModel(model)
+    if not model or not model:IsA("Model") then return nil end
+    local folder = getWildPetFolder()
+    if folder then
+        local refName = string.match(model.Name, "^WildPet_.-_(.+)$")
+        if refName then
+            local ref = folder:FindFirstChild(refName)
+            if ref and ref:IsA("BasePart") then return ref end
+        end
+        for _, child in ipairs(folder:GetChildren()) do
+            if child:IsA("BasePart") and child:GetAttribute("PetName") == model:GetAttribute("PetName") then
+                return child
             end
         end
-        print("===== BUY REMOTES =====")
-        print("GameEvents:", table.concat(foundGE, ", "))
-        print("Networking:", table.concat(foundNet, ", "))
-        print("=======================")
+    end
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("BasePart") and (d:GetAttribute("Price") or d:FindFirstChildWhichIsA("ProximityPrompt")) then
+            return d
+        end
+    end
+    return getModelRoot(model)
+end
+
+local function isRefTameable(refPart)
+    if not refPart or not refPart:IsA("BasePart") or not refPart.Parent then return false end
+    local ownerId = refPart:GetAttribute("OwnerUserId")
+    if ownerId == LocalPlayer.UserId then return false end
+    if type(ownerId) == "number" and ownerId ~= 0 then return false end
+    local price = refPart:GetAttribute("Price")
+    if type(price) == "number" and getSheckles() < price then return false end
+    return true
+end
+
+local function matchesPetName(species, target)
+    if not species or not target then return false end
+    local a = string.lower(tostring(species)):gsub("%s+", "")
+    local b = string.lower(tostring(target)):gsub("%s+", "")
+    return a == b or a:find(b, 1, true) ~= nil or b:find(a, 1, true) ~= nil
+end
+
+local function getModelRoot(model)
+    return model.PrimaryPart or model:FindFirstChild("RootPart") or model:FindFirstChildWhichIsA("BasePart")
+end
+
+local function catchWildPet(model, ref)
+    if not model or not ref then return false end
+    if not Networking or not Networking.Pets or not Networking.Pets.WildPetTame then return false end
+    local hrp = getRoot(LocalPlayer)
+    if not hrp then return false end
+
+    local key = tostring(ref)
+    local now = os.clock()
+    if petCatchCooldown[key] and now - petCatchCooldown[key] < 8 then
+        return false
+    end
+    petCatchCooldown[key] = now
+
+    local savedCF = hrp.CFrame
+    local root = getModelRoot(model)
+    if root then
+        pcall(function() hrp.CFrame = CFrame.new(root.Position + Vector3.new(0, 3, 0)) end)
+    end
+    task.wait(0.2)
+
+    local tameDone = false
+    local conn
+    if Networking.Pets.WildPetTameResult and Networking.Pets.WildPetTameResult.OnClientEvent then
+        conn = Networking.Pets.WildPetTameResult.OnClientEvent:Connect(function(_, userId)
+            if userId == LocalPlayer.UserId then tameDone = true end
+        end)
+    end
+
+    pcall(function() Networking.Pets.WildPetTame:Fire(ref) end)
+
+    local deadline = os.clock() + 2.5
+    while not tameDone and os.clock() < deadline do task.wait(0.08) end
+    if conn then conn:Disconnect() end
+
+    pcall(function() hrp.CFrame = savedCF end)
+
+    if tameDone then
+        local petName = model:GetAttribute("PetName") or model.Name
+        BoughtPets[petName] = (BoughtPets[petName] or 0) + 1
+        return true
+    end
+    return false
+end
+
+local function collectWildPetModels()
+    local out = {}
+    local seen = {}
+    local spawns = getWildPetSpawns()
+    if spawns then
+        for _, model in ipairs(spawns:GetChildren()) do
+            if model:IsA("Model") and not seen[model] then
+                seen[model] = true
+                table.insert(out, model)
+            end
+        end
+    end
+    local map = Services.Workspace:FindFirstChild("Map")
+    if map then
+        for _, obj in ipairs(map:GetDescendants()) do
+            if obj:IsA("Model") and obj.Name:find("^WildPet") and not seen[obj] then
+                seen[obj] = true
+                table.insert(out, obj)
+            end
+        end
+    end
+    return out
+end
+
+GAGTab:Toggle({
+    Title = "Auto Buy Pet",
+    Desc  = "Auto buy select pet",
+    Default = false,
+    Callback = function(state)
+        genv.ftgs_AutoBuyPet = state
+        if state and (not Networking or not Networking.Pets or not Networking.Pets.WildPetTame) then
+            WindUI:Notify({ Title = "Auto Buy Pet", Content = "Networking.Pets.WildPetTame khong ton tai!", Icon = "circle-x", Duration = 5 })
+        end
         WindUI:Notify({
-            Title = "Buy remotes (xem F9)",
-            Content = ("GE: %d | Net: %d"):format(#foundGE, #foundNet),
-            Icon = "info",
-            Duration = 6,
+            Title = "Auto Buy Pet",
+            Content = state and "DA BAT" or "Da tat",
+            Icon = state and "play" or "pause",
+            Duration = 2,
         })
     end
 })
+
+GAGTab:Toggle({
+    Title = "Mua TAT CA Pet",
+    Desc  = "Auto buy all pet in server",
+    Default = false,
+    Callback = function(v)
+        BuyAllPets = v
+        if v then
+            -- Tu dong bat Auto Buy Pet de user khong can click 2 toggle
+            genv.ftgs_AutoBuyPet = true
+        end
+        WindUI:Notify({
+            Title = "Mua TAT CA Pet",
+            Content = v and "ON - mua het pet spawn (tu bat Auto Buy Pet)" or "OFF - dung dropdown",
+            Icon = v and "shopping-cart" or "pause",
+            Duration = 3,
+        })
+    end
+})
+
+pcall(function()
+    GAGTab:Dropdown({
+        Title = "Chon Pet de mua (khi 'Mua TAT CA Pet' = OFF)",
+        Values = PET_LIST,
+        Value = nil,
+        Multi = true,
+        AllowNone = true,
+        Callback = function(sel)
+            PetWhitelist = {}
+            if type(sel) == "table" then
+                for k, v in pairs(sel) do
+                    if type(v) == "string" then PetWhitelist[v] = true
+                    elseif type(k) == "string" and v then PetWhitelist[k] = true end
+                end
+            end
+        end
+    })
+end)
 
 ------------------------------------------------------------
 -- 10) AUTO PLANT (auto detect remote)
@@ -941,248 +1536,629 @@ GAGTab:Button({
 
 GAGTab:Section({ Title = "Auto Plant" })
 
-local plantInterval = 0.5
-local plantMode     = "Below"
-local plantSpacing  = 6
-local cachedPlantRemote = nil
+local plantInterval = 0.4
 
--- CONFIRMED từ source: GameEvents.Plant_RE:FireServer(Position, "SeedName")
-local PLANT_REMOTE_NAMES = {
-    "Plant_RE", "PlantSeed", "PlantSeed_RE", "Plant", "PlaceSeed", "PlantItem",
+-- Wiki seed list (de chon trong dropdown)
+local WIKI_SEED_LIST = {
+    "Carrot", "Strawberry", "Blueberry", "Tulip", "Tomato",
+    "Apple", "Bamboo", "Corn", "Cactus", "Pineapple",
+    "Mushroom", "Green Bean", "Banana", "Grape", "Coconut",
+    "Mango", "Dragon Fruit", "Acorn", "Cherry", "Sunflower",
+    "Venus Fly Trap", "Pomegranate", "Poison Apple", "Venom Spitter",
+    "Moon Bloom", "Dragon\'s Breath",
 }
 
-local function findPlantRemote()
-    if cachedPlantRemote and cachedPlantRemote.Parent then return cachedPlantRemote end
-    local GE = Services.ReplicatedStorage:FindFirstChild("GameEvents")
-    if GE then
-        for _, n in ipairs(PLANT_REMOTE_NAMES) do
-            local r = GE:FindFirstChild(n)
-            if r and (r:IsA("RemoteEvent") or r:IsA("RemoteFunction")) then
-                cachedPlantRemote = r
-                return r
+local PlantWhitelist = {}  -- {SeedName = true}
+local PlantAll = false      -- OFF = chi plant seed da chon
+
+-- TIM seed tool theo attribute "SeedTool" (chuan tu game source)
+local function findSeedTool(seedName)
+    local function scan(container)
+        if not container then return nil end
+        for _, t in ipairs(container:GetChildren()) do
+            if t:IsA("Tool") then
+                local attr = t:GetAttribute("SeedTool")
+                if attr and (seedName == nil or attr == seedName) then
+                    return t, attr
+                end
             end
         end
     end
-    -- Quét toàn bộ ReplicatedStorage
-    for _, obj in ipairs(Services.ReplicatedStorage:GetDescendants()) do
-        if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") then
-            local n = obj.Name:lower()
-            if n:find("plant") and not n:find("plantid") then
-                cachedPlantRemote = obj
-                return obj
+    local t, n = scan(LocalPlayer.Character)
+    if t then return t, n end
+    return scan(LocalPlayer:FindFirstChild("Backpack"))
+end
+
+-- Lay danh sach seed name tu inventory tool (theo attribute)
+local function getInventorySeedNames()
+    local names = {}
+    local seen = {}
+    local function scan(container)
+        if not container then return end
+        for _, t in ipairs(container:GetChildren()) do
+            if t:IsA("Tool") then
+                local attr = t:GetAttribute("SeedTool")
+                if attr and not seen[attr] then
+                    seen[attr] = true
+                    table.insert(names, attr)
+                end
+            end
+        end
+    end
+    scan(LocalPlayer.Character)
+    scan(LocalPlayer:FindFirstChild("Backpack"))
+    return names
+end
+
+-- Equip tool va doi tool xuat hien trong Character
+local function equipTool(tool)
+    if not tool then return false end
+    local char = LocalPlayer.Character
+    if not char then return false end
+    if tool.Parent == char then return true end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum then return false end
+    pcall(function() hum:EquipTool(tool) end)
+    local deadline = os.clock() + 0.4
+    while tool.Parent ~= char and os.clock() < deadline do
+        task.wait(0.03)
+    end
+    return tool.Parent == char
+end
+
+-- Gear tools (dung chung Plant + Sprinkler)
+local SPRINKLER_RARITIES = { "Super", "Legendary", "Rare", "Uncommon", "Common" }
+local SPRINKLER_PRIORITY = { "Super Sprinkler", "Legendary Sprinkler", "Rare Sprinkler", "Uncommon Sprinkler", "Common Sprinkler" }
+local WATERINGCAN_PRIORITY = { "Super Watering Can", "Common Watering Can" }
+
+local function findGearByAttr(attrName, priorityList)
+    local found = {}
+    local function scan(c)
+        if not c then return end
+        for _, t in ipairs(c:GetChildren()) do
+            if t:IsA("Tool") then
+                local name = t:GetAttribute(attrName)
+                if name then found[name] = t end
+            end
+        end
+    end
+    scan(LocalPlayer.Character)
+    scan(LocalPlayer:FindFirstChild("Backpack"))
+    for _, name in ipairs(priorityList) do
+        local t = found[name]
+        if t then return t, name end
+    end
+    return nil
+end
+
+-- Fire plant qua Networking.Plant.PlantSeed (CHUAN tu source)
+local function firePlant(plantPos, seedName, tool)
+    if not Networking then return false end
+    local plant = Networking.Plant
+    if not plant or not plant.PlantSeed then return false end
+    local ok = pcall(function() plant.PlantSeed:Fire(plantPos, seedName, tool) end)
+    return ok
+end
+
+-- Plant 1 lan: equip seed -> random plant spot -> fire
+local function plantOneSeed(seedName)
+    local tool = findSeedTool(seedName)
+    if not tool then return false end
+    if not equipTool(tool) then return false end
+
+    local plantPos = getRandomPlantSpot()
+    if not plantPos then return false end
+    goToPlantSpot(plantPos)
+    return firePlant(plantPos, seedName, tool)
+end
+
+-- Sprinkler/Watering: equip gear -> random plant spot -> fire (cung logic plant)
+local function useSprinklerAtRandomSpot()
+    if not Networking then return false end
+    local plotId = getPlotIdAttribute()
+    if not plotId then return false end
+    local plantPos = getRandomPlantSpot()
+    if not plantPos then return false end
+    goToPlantSpot(plantPos)
+
+    local canTool, canName = findGearByAttr("WateringCan", WATERINGCAN_PRIORITY)
+    local sprinklerTool, sprinklerName = findGearByAttr("Sprinkler", SPRINKLER_PRIORITY)
+    if not canTool and not sprinklerTool then return false end
+
+    local used = false
+    if canTool and Networking.WateringCan and Networking.WateringCan.UseWateringCan then
+        equipTool(canTool)
+        pcall(function()
+            Networking.WateringCan.UseWateringCan:Fire(plantPos - Vector3.new(0, 0.3, 0), canName, canTool)
+        end)
+        used = true
+        task.wait(0.4)
+    end
+    if sprinklerTool and Networking.Place and Networking.Place.PlaceSprinkler then
+        equipTool(sprinklerTool)
+        pcall(function()
+            Networking.Place.PlaceSprinkler:Fire(plantPos, sprinklerName, sprinklerTool, plotId)
+        end)
+        used = true
+    end
+    return used
+end
+
+GAGTab:Toggle({
+    Title = "Auto Plant",
+    Desc  = "Hold seed, plant random spot",
+    Default = false,
+    Callback = function(state)
+        genv.ftgs_AutoPlant = state
+        if state then
+            if not Networking or not Networking.Plant or not Networking.Plant.PlantSeed then
+                WindUI:Notify({ Title = "Plant", Content = "Networking.Plant.PlantSeed khong ton tai!", Icon = "circle-x", Duration = 5 })
+            elseif PlantAll then
+                local n = #getInventorySeedNames()
+                if n == 0 then
+                    WindUI:Notify({ Title = "Auto Plant", Content = "Inventory chua co seed", Icon = "circle-x", Duration = 4 })
+                else
+                    cachePlantPositions()
+                    WindUI:Notify({ Title = "Auto Plant", Content = ("DA BAT - plant tat ca (%d loai seed)"):format(n), Icon = "play", Duration = 3 })
+                end
+            elseif next(PlantWhitelist) == nil then
+                WindUI:Notify({ Title = "Auto Plant", Content = "Chon seed trong dropdown truoc", Icon = "circle-x", Duration = 4 })
+            else
+                cachePlantPositions()
+                WindUI:Notify({ Title = "Auto Plant", Content = "DA BAT", Icon = "play", Duration = 2 })
+            end
+        else
+            WindUI:Notify({ Title = "Auto Plant", Content = "Da tat", Icon = "pause", Duration = 2 })
+        end
+    end
+})
+
+GAGTab:Toggle({
+    Title = "Plant TAT CA seed trong inventory",
+    Desc  = "ON = plant het seed co trong inventory | OFF = chi plant seed chon trong dropdown",
+    Default = false,
+    Callback = function(v)
+        PlantAll = v
+    end
+})
+
+pcall(function()
+    GAGTab:Dropdown({
+        Title = "Chon Seed de plant (khi 'Plant TAT CA' = OFF)",
+        Values = WIKI_SEED_LIST,
+        Value = nil,
+        Multi = true,
+        AllowNone = true,
+        Callback = function(sel)
+            PlantWhitelist = {}
+            PlantAll = false
+            if type(sel) == "table" then
+                for k, v in pairs(sel) do
+                    if type(v) == "string" then PlantWhitelist[v] = true
+                    elseif type(k) == "string" and v then PlantWhitelist[k] = true end
+                end
+            end
+        end
+    })
+end)
+
+GAGTab:Slider({
+    Title = "Toc do Plant (giay)",
+    Step  = 0.1,
+    Value = { Min = 0.2, Max = 3, Default = 0.4 },
+    Callback = function(v) plantInterval = v end
+})
+
+------------------------------------------------------------
+-- 10c) AUTO EXPAND GARDEN
+------------------------------------------------------------
+
+GAGTab:Section({ Title = "Auto Expand Garden" })
+
+genv.ftgs_AutoExpand = false
+local expandInterval = 8
+
+GAGTab:Toggle({
+    Title = "Auto Expand Garden",
+    Desc  = "Auto expand garden plot",
+    Default = false,
+    Callback = function(v)
+        genv.ftgs_AutoExpand = v
+        if v and not (Networking and Networking.Actions and Networking.Actions.ExpandGarden) then
+            WindUI:Notify({ Title = "Auto Expand", Content = "Networking.Actions.ExpandGarden khong ton tai!", Icon = "circle-x", Duration = 4 })
+        end
+        WindUI:Notify({ Title = "Auto Expand", Content = v and "DA BAT" or "Da tat", Icon = v and "play" or "pause", Duration = 2 })
+    end
+})
+
+-- Loop
+task.spawn(function()
+    while true do
+        task.wait(expandInterval)
+        if genv.ftgs_AutoExpand and Networking and Networking.Actions and Networking.Actions.ExpandGarden then
+            pcall(function() Networking.Actions.ExpandGarden:Fire() end)
+        end
+    end
+end)
+
+------------------------------------------------------------
+-- 10d) AUTO SPRINKLER / WATERING CAN
+------------------------------------------------------------
+
+GAGTab:Section({ Title = "Auto Sprinkler & Watering" })
+
+genv.ftgs_AutoSprinkler = false
+local sprinklerInterval = 0.5
+
+GAGTab:Toggle({
+    Title = "Auto Sprinkler + Watering Can",
+    Desc  = "Hold gear, dat random plant spot",
+    Default = false,
+    Callback = function(v)
+        genv.ftgs_AutoSprinkler = v
+        if v then cachePlantPositions() end
+        WindUI:Notify({ Title = "Auto Sprinkler", Content = v and "DA BAT" or "Da tat", Icon = v and "play" or "pause", Duration = 2 })
+    end
+})
+
+pcall(function()
+    GAGTab:Dropdown({
+        Title = "Chon Sprinkler rarity",
+        Values = SPRINKLER_RARITIES,
+        Value = SPRINKLER_RARITIES,
+        Multi = true,
+        AllowNone = false,
+        Callback = function(sel)
+            local enabled = {}
+            if type(sel) == "table" then
+                for k, v in pairs(sel) do
+                    local name = (type(v) == "string") and v or k
+                    if type(name) == "string" then enabled[name] = true end
+                end
+            end
+            local list = {}
+            for _, r in ipairs(SPRINKLER_RARITIES) do
+                if enabled[r] then table.insert(list, r .. " Sprinkler") end
+            end
+            if #list > 0 then SPRINKLER_PRIORITY = list end
+        end
+    })
+end)
+
+-- Loop (cung logic random spot nhu Auto Plant)
+task.spawn(function()
+    while true do
+        task.wait(sprinklerInterval)
+        if genv.ftgs_AutoSprinkler then
+            pcall(useSprinklerAtRandomSpot)
+        end
+    end
+end)
+
+------------------------------------------------------------
+-- 10e) AUTO SHOVEL (xoa cay)
+------------------------------------------------------------
+
+GAGTab:Section({ Title = "Auto Shovel" })
+
+genv.ftgs_AutoShovel = false
+local ShovelWhitelist = {}    -- {PlantName = true}
+local ShovelAll       = false  -- ON = shovel het plant trong plot
+
+-- Wiki crop list: https://growagarden2.fandom.com/wiki/Crops
+local WIKI_CROP_LIST = {
+    "Carrot", "Strawberry", "Blueberry", "Tulip", "Tomato",
+    "Apple", "Bamboo", "Corn", "Cactus", "Pineapple",
+    "Mushroom", "Green Bean", "Banana", "Grape", "Coconut",
+    "Mango", "Dragon Fruit", "Acorn", "Cherry", "Sunflower",
+    "Venus Fly Trap", "Pomegranate", "Poison Apple", "Venom Spitter",
+    "Moon Bloom", "Dragon\'s Breath",
+}
+
+local function findShovelTool()
+    local function scan(c)
+        if not c then return nil end
+        for _, t in ipairs(c:GetChildren()) do
+            if t:IsA("Tool") and t:GetAttribute("Shovel") then
+                return t, t:GetAttribute("Shovel")
+            end
+        end
+    end
+    local t, n = scan(LocalPlayer.Character)
+    if t then return t, n end
+    return scan(LocalPlayer:FindFirstChild("Backpack"))
+end
+
+-- Lay plants trong plot voi seedName
+local function getPlantsToShovel()
+    local out = {}
+    local plot = getCachedOwnedPlot()
+    if not plot then return out end
+    local plantsFolder = plot:FindFirstChild("Plants")
+    if not plantsFolder then return out end
+    for _, p in ipairs(plantsFolder:GetChildren()) do
+        local plantId = p:GetAttribute("PlantId")
+        local seedName = p:GetAttribute("SeedName") or p:GetAttribute("PlantName") or p.Name
+        if plantId and seedName then
+            if ShovelAll or ShovelWhitelist[seedName] then
+                table.insert(out, { plantId = plantId, seedName = seedName, plant = p })
+            end
+        end
+    end
+    return out
+end
+
+GAGTab:Toggle({
+    Title = "Auto Shovel",
+    Desc  = "Auto shovel select plant",
+    Default = false,
+    Callback = function(v)
+        genv.ftgs_AutoShovel = v
+        if v and not findShovelTool() then
+            WindUI:Notify({ Title = "Auto Shovel", Content = "Khong co Shovel trong inventory!", Icon = "circle-x", Duration = 4 })
+        end
+        WindUI:Notify({ Title = "Auto Shovel", Content = v and "DA BAT" or "Da tat", Icon = v and "play" or "pause", Duration = 2 })
+    end
+})
+
+GAGTab:Toggle({
+    Title = "Shovel TAT CA plant",
+    Desc  = "ON = shovel het plant trong plot | OFF = chi shovel plant chon",
+    Default = false,
+    Callback = function(v)
+        ShovelAll = v
+        if v then genv.ftgs_AutoShovel = true end
+    end
+})
+
+pcall(function()
+    GAGTab:Dropdown({
+        Title = "Chon plant de shovel (khi 'Shovel TAT CA' = OFF)",
+        Values = WIKI_CROP_LIST,
+        Value = nil,
+        Multi = true,
+        AllowNone = true,
+        Callback = function(sel)
+            ShovelWhitelist = {}
+            if type(sel) == "table" then
+                for k, v in pairs(sel) do
+                    if type(v) == "string" then ShovelWhitelist[v] = true
+                    elseif type(k) == "string" and v then ShovelWhitelist[k] = true end
+                end
+            end
+        end
+    })
+end)
+
+-- Loop: 0.5s shovel 1 plant
+task.spawn(function()
+    while true do
+        task.wait(0.5)
+        if genv.ftgs_AutoShovel and Networking and Networking.Shovel and Networking.Shovel.UseShovel then
+            pcall(function()
+                local shovelTool, shovelName = findShovelTool()
+                if not shovelTool or not shovelName then return end
+                equipTool(shovelTool)
+                local plants = getPlantsToShovel()
+                local t = plants[1]
+                if t then
+                    pcall(function()
+                        Networking.Shovel.UseShovel:Fire(t.plantId, "", shovelName, shovelTool)
+                    end)
+                end
+            end)
+        end
+    end
+end)
+
+------------------------------------------------------------
+-- 10b) ANTI STEAL (cầm shovel - hit player ăn cắp)
+------------------------------------------------------------
+
+GAGTab:Section({ Title = "Anti-Steal (Shovel)" })
+
+genv.ftgs_AntiSteal = false
+
+local function findShovel()
+    -- Tìm shovel trong character (đang cầm)
+    if LocalPlayer.Character then
+        for _, t in ipairs(LocalPlayer.Character:GetChildren()) do
+            if t:IsA("Tool") and t.Name:lower():find("shovel") then
+                return t, true  -- second value = equipped
+            end
+        end
+    end
+    -- Tìm trong backpack
+    local bp = LocalPlayer:FindFirstChild("Backpack")
+    if bp then
+        for _, t in ipairs(bp:GetChildren()) do
+            if t:IsA("Tool") and t.Name:lower():find("shovel") then
+                return t, false
             end
         end
     end
     return nil
 end
 
-local function getEquippedSeedName()
-    local char = LocalPlayer.Character
-    if not char then return nil end
-    local tool = char:FindFirstChildOfClass("Tool")
-    if not tool then return nil end
-    -- Roblox tool name thường là "Carrot Seed" hoặc "Carrot"
-    local n = tool.Name
-    n = n:gsub(" Seed", ""):gsub("Seed", "")
-    return n:match("^%s*(.-)%s*$"), tool
-end
-
-local function firePlant(position, seedName)
-    local rem = findPlantRemote()
-    if rem then
-        if rem:IsA("RemoteEvent") then
-            pcall(function() rem:FireServer(position, seedName) end)
-            pcall(function() rem:FireServer(seedName, position) end)
-            pcall(function() rem:FireServer(position) end)
-        else
-            pcall(function() rem:InvokeServer(position, seedName) end)
-        end
+local function equipShovel()
+    local tool, equipped = findShovel()
+    if not tool then return false end
+    if equipped then return true end
+    local hum = getHumanoid(LocalPlayer)
+    if hum then
+        pcall(function() hum:EquipTool(tool) end)
         return true
     end
-    if Networking then
-        for _, path in ipairs({ {"Garden","Plant"}, {"Garden","PlantSeed"}, {"Plant","Plant"} }) do
-            local fn = (Networking[path[1]] or {})[path[2]]
-            if fn and fn.Fire then
-                pcall(function() fn:Fire(position, seedName) end)
-                return true
+    return false
+end
+
+-- Detect player đang đứng trong plot của mình (kẻ ăn cắp)
+local function findStealersInPlot()
+    local plot = getOwnedPlot()
+    if not plot then return {} end
+    local visual = plot:FindFirstChild("Visual")
+    local area = visual and visual:FindFirstChild("PlotSizeReferenceVisual")
+    if not area then return {} end
+
+    local stealers = {}
+    local halfX = area.Size.X / 2
+    local halfZ = area.Size.Z / 2
+    for _, p in ipairs(Services.Players:GetPlayers()) do
+        if p ~= LocalPlayer and p.Character then
+            local root = getRoot(p)
+            if root then
+                local lp = area.CFrame:PointToObjectSpace(root.Position)
+                if math.abs(lp.X) < halfX and math.abs(lp.Z) < halfZ then
+                    table.insert(stealers, p)
+                end
             end
         end
     end
-    return false
+    return stealers
+end
+
+local function attackPlayer(target)
+    local targetRoot = getRoot(target)
+    local myRoot = getRoot(LocalPlayer)
+    if not (targetRoot and myRoot) then return end
+
+    -- TP toi player (bypass tween neu bat)
+    smartTeleport(targetRoot.CFrame + Vector3.new(0, 0, 2))
+    task.wait(0.05)
+
+    -- Equip shovel nếu chưa
+    equipShovel()
+    task.wait(0.05)
+
+    -- Activate shovel (hit) nhiều lần
+    local char = LocalPlayer.Character
+    if char then
+        local tool = char:FindFirstChildOfClass("Tool")
+        if tool then
+            for _ = 1, 3 do
+                pcall(function() tool:Activate() end)
+                task.wait(0.05)
+            end
+        end
+    end
 end
 
 GAGTab:Toggle({
-    Title = "Auto Plant",
-    Desc  = "Cần cầm seed (tool) - tự trồng quanh vị trí đang đứng",
+    Title = "Anti-Steal Shovel",
+    Desc  = "Hit player stealing in your garden",
     Default = false,
     Callback = function(state)
-        genv.ftgs_AutoPlant = state
+        genv.ftgs_AntiSteal = state
         if state then
-            local rem = findPlantRemote()
-            if not rem then
-                WindUI:Notify({ Title = "Plant Remote", Content = "Không tìm được Plant remote!", Icon = "circle-x", Duration = 4 })
+            local tool = findShovel()
+            if not tool then
+                WindUI:Notify({ Title = "Anti-Steal", Content = "Chưa có Shovel trong inventory!", Icon = "circle-x", Duration = 4 })
+            else
+                WindUI:Notify({ Title = "Anti-Steal", Content = "Đã bật - sẵn sàng đuổi kẻ ăn cắp", Icon = "swords", Duration = 3 })
             end
-        end
-        WindUI:Notify({
-            Title = "Auto Plant",
-            Content = state and "Đã bật" or "Đã tắt",
-            Icon = state and "play" or "pause",
-            Duration = 2,
-        })
-    end
-})
-
-pcall(function()
-    GAGTab:Dropdown({
-        Title = "Chế độ Plant",
-        Values = { "Below", "Line", "Circle" },
-        Value = "Below",
-        Multi = false,
-        Callback = function(v)
-            if type(v) == "table" then v = v[1] or v[next(v)] end
-            plantMode = v or "Below"
-        end
-    })
-end)
-
-GAGTab:Slider({
-    Title = "Khoảng cách giữa các plant (studs)",
-    Step  = 1,
-    Value = { Min = 3, Max = 20, Default = 6 },
-    Callback = function(v) plantSpacing = v end
-})
-
-GAGTab:Slider({
-    Title = "Tốc độ Plant (giây)",
-    Step  = 0.1,
-    Value = { Min = 0.2, Max = 3, Default = 0.5 },
-    Callback = function(v) plantInterval = v end
-})
-
-GAGTab:Button({
-    Title = "Plant 1 lần ngay",
-    Icon  = "sprout",
-    Callback = function()
-        local hrp = getRoot(LocalPlayer)
-        local seed, tool = getEquippedSeedName()
-        if not hrp or not seed then
-            WindUI:Notify({ Title = "Auto Plant", Content = "Chưa cầm seed (tool)", Icon = "circle-x", Duration = 3 })
-            return
-        end
-        firePlant(hrp.Position, seed)
-        WindUI:Notify({ Title = "Plant", Content = "Đã fire plant: " .. seed, Icon = "circle-check", Duration = 2 })
-    end
-})
-
-GAGTab:Button({
-    Title = "Debug: Tìm Plant remote",
-    Icon  = "search",
-    Callback = function()
-        cachedPlantRemote = nil
-        local rem = findPlantRemote()
-        if rem then
-            WindUI:Notify({ Title = "Plant Remote", Content = "Tìm thấy: " .. rem:GetFullName(), Icon = "circle-check", Duration = 6 })
-            print("[NTMT HUB] Plant remote:", rem:GetFullName())
         else
-            WindUI:Notify({ Title = "Plant Remote", Content = "Không tìm thấy", Icon = "circle-x", Duration = 5 })
+            WindUI:Notify({ Title = "Anti-Steal", Content = "Đã tắt", Icon = "pause", Duration = 2 })
         end
     end
 })
 
 ------------------------------------------------------------
--- 11) AUTO COLLECT DROPS
+-- 11) AUTO COLLECT (Rainbow/Gold Seed + Item Drop)
 ------------------------------------------------------------
 
-GAGTab:Section({ Title = "Auto Collect Drops" })
+GAGTab:Section({ Title = "Auto Collect" })
 
-local collectInterval = 0.4
-local collectReturn   = true
-local collectMaxRange = 250
-local collectKeywords = {
-    gold = true, rainbow = true, legend = false,
-    mythic = false, special = false, drop = true,
-}
+genv.ftgs_AutoCollectRainbowGold = false
+genv.ftgs_AutoCollectItemDrop    = false
 
-local DROP_FOLDER_NAMES = {
-    "Drops", "DroppedItems", "Items", "Pickups", "WorldDrops", "Loot",
-}
+local collectInterval = 0.3
 
-local function findDropFolders()
-    local result = {}
-    for _, name in ipairs(DROP_FOLDER_NAMES) do
-        local f = Services.Workspace:FindFirstChild(name)
-        if f then table.insert(result, f) end
-    end
-    return result
+-- Tu source: Map.SeedPackSpawnServerLocations chua spawn voi attr RainbowSeed / GoldSeed
+local function getSeedPackFolder()
+    local map = Services.Workspace:FindFirstChild("Map")
+    return map and map:FindFirstChild("SeedPackSpawnServerLocations")
 end
 
-local function nameMatchesKeyword(name)
-    name = name:lower()
-    for k, enabled in pairs(collectKeywords) do
-        if enabled and name:find(k, 1, true) then return true end
+local function isRainbowGoldSeed(item)
+    if not item or not item.Parent then return false end
+    -- Check attribute truoc (chuan tu game)
+    if item:GetAttribute("RainbowSeed") == true or item:GetAttribute("GoldSeed") == true then
+        return item:FindFirstChildWhichIsA("ProximityPrompt", true) ~= nil
+    end
+    -- Fallback theo ten
+    local n = item.Name:lower()
+    if n:find("rainbow") or n:find("gold") then
+        return item:FindFirstChildWhichIsA("ProximityPrompt", true) ~= nil
     end
     return false
 end
 
-local function isValidDrop(item)
+local function isItemDrop(item)
     if not item or not item.Parent then return false end
     if Gardens and item:IsDescendantOf(Gardens) then return false end
     if LocalPlayer.Character and item:IsDescendantOf(LocalPlayer.Character) then return false end
     local prompt = item:FindFirstChildWhichIsA("ProximityPrompt", true)
     if not prompt then return false end
     local actionText = (prompt.ActionText or ""):lower()
-    local objectText = (prompt.ObjectText or ""):lower()
-    if not (actionText:find("pick") or actionText:find("collect")
-         or objectText:find("pick") or objectText:find("collect") or objectText:find("drop")
-         or nameMatchesKeyword(item.Name)) then
-        return false
+    if actionText:find("pick") or actionText:find("collect") then
+        -- Loại trừ rainbow/gold (đã có toggle riêng)
+        local n = item.Name:lower()
+        if n:find("rainbow") or n:find("gold") then return false end
+        return true
     end
-    return true, prompt
+    return false
 end
 
-local function collectItem(item, prompt)
+local function fireProximityPromptStrong(prompt)
+    if not prompt or not prompt:IsA("ProximityPrompt") then return false end
+    if fireproximityprompt then
+        local ok = pcall(fireproximityprompt, prompt, prompt.HoldDuration)
+        if ok then return true end
+        ok = pcall(fireproximityprompt, prompt)
+        if ok then return true end
+    end
+    -- Fallback: InputHoldBegin/End
+    local ok = pcall(function()
+        local oldHold = prompt.HoldDuration
+        prompt.HoldDuration = 0
+        prompt:InputHoldBegin()
+        task.wait(0.05)
+        prompt:InputHoldEnd()
+        prompt.HoldDuration = oldHold
+    end)
+    return ok
+end
+
+local function fireCollect(item)
     local hrp = getRoot(LocalPlayer)
     if not hrp then return end
-    local root = getPartFromObj(item)
-    if not root then return end
-    local dist = (root.Position - hrp.Position).Magnitude
-    if dist > collectMaxRange then return end
-    pcall(function() hrp.CFrame = CFrame.new(root.Position + Vector3.new(0, 3, 0)) end)
-    task.wait(0.06)
-    if prompt and fireproximityprompt then
-        pcall(fireproximityprompt, prompt, 0)
+    local part = getPartFromObj(item)
+    local pos
+    if part then
+        pos = part.Position
+    elseif item:IsA("Model") then
+        pos = item:GetPivot().Position
     end
-end
-
-local function scanDrops()
-    local drops = {}
-    local folders = findDropFolders()
-    if #folders > 0 then
-        for _, folder in ipairs(folders) do
-            for _, item in ipairs(folder:GetChildren()) do
-                local ok, prompt = isValidDrop(item)
-                if ok then table.insert(drops, { item = item, prompt = prompt }) end
-            end
-        end
-    else
-        for _, item in ipairs(Services.Workspace:GetChildren()) do
-            if item:IsA("Model") or item:IsA("Tool") or item:IsA("BasePart") then
-                local ok, prompt = isValidDrop(item)
-                if ok then table.insert(drops, { item = item, prompt = prompt }) end
-            end
-        end
+    if not pos then return end
+    local origCF = hrp.CFrame
+    pcall(function() hrp.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0)) end)
+    task.wait(0.15)
+    local prompt = item:FindFirstChildWhichIsA("ProximityPrompt", true)
+    if prompt then
+        fireProximityPromptStrong(prompt)
+        task.wait(prompt.HoldDuration + 0.1)
     end
-    return drops
+    pcall(function() hrp.CFrame = origCF end)
 end
 
 GAGTab:Toggle({
-    Title = "Auto Collect Drops",
-    Desc  = "Chỉ collect item có ProximityPrompt Pickup/Collect (bỏ qua plant)",
+    Title = "Auto Collect Rainbow/Gold Seed",
+    Desc  = "Auto collect rainbow/gold seed",
     Default = false,
     Callback = function(state)
-        genv.ftgs_AutoCollect = state
+        genv.ftgs_AutoCollectRainbowGold = state
         WindUI:Notify({
-            Title = "Auto Collect",
+            Title = "Auto Collect Rainbow/Gold",
             Content = state and "Đã bật" or "Đã tắt",
             Icon = state and "play" or "pause",
             Duration = 2,
@@ -1190,52 +2166,16 @@ GAGTab:Toggle({
     end
 })
 
-GAGTab:Slider({
-    Title = "Chu kỳ Auto Collect (giây)",
-    Step  = 0.05,
-    Value = { Min = 0.2, Max = 3, Default = 0.4 },
-    Callback = function(v) collectInterval = v end
-})
-
-GAGTab:Slider({
-    Title = "Khoảng cách tối đa (studs)",
-    Step  = 10,
-    Value = { Min = 50, Max = 1000, Default = 250 },
-    Callback = function(v) collectMaxRange = v end
-})
-
 GAGTab:Toggle({
-    Title = "Quay về vị trí cũ sau khi collect",
-    Default = true,
-    Callback = function(v) collectReturn = v end
-})
-
-for _, kw in ipairs({ "gold", "rainbow", "legend", "mythic", "special", "drop" }) do
-    local keyword = kw
-    GAGTab:Toggle({
-        Title = "Collect '" .. keyword .. "'",
-        Default = collectKeywords[keyword] == true,
-        Callback = function(v) collectKeywords[keyword] = v end
-    })
-end
-
-GAGTab:Button({
-    Title = "Quét & Collect 1 lần ngay",
-    Icon  = "package",
-    Callback = function()
-        local hrp = getRoot(LocalPlayer)
-        local orig = hrp and hrp.CFrame
-        local drops = scanDrops()
-        for _, d in ipairs(drops) do
-            collectItem(d.item, d.prompt)
-        end
-        if collectReturn and orig and hrp then
-            pcall(function() hrp.CFrame = orig end)
-        end
+    Title = "Auto Collect Item Drop",
+    Desc  = "Auto collect item drop",
+    Default = false,
+    Callback = function(state)
+        genv.ftgs_AutoCollectItemDrop = state
         WindUI:Notify({
-            Title = "Auto Collect",
-            Content = ("Tìm thấy %d drop"):format(#drops),
-            Icon = #drops > 0 and "circle-check" or "info",
+            Title = "Auto Collect Item Drop",
+            Content = state and "Đã bật" or "Đã tắt",
+            Icon = state and "play" or "pause",
             Duration = 2,
         })
     end
@@ -1320,6 +2260,22 @@ GAGTab:Button({
 -- 13) TIỆN ÍCH
 ------------------------------------------------------------
 
+GAGTab:Section({ Title = "Redeem Code" })
+
+GAGTab:Button({
+    Title = "Redeem TEAMGREENBEAN",
+    Desc  = "1 click = gui code TEAMGREENBEAN",
+    Icon  = "ticket",
+    Callback = function()
+        if not Networking or not Networking.Settings or not Networking.Settings.SubmitCode then
+            WindUI:Notify({ Title = "Redeem", Content = "Networking.Settings.SubmitCode khong ton tai!", Icon = "circle-x", Duration = 4 })
+            return
+        end
+        pcall(function() Networking.Settings.SubmitCode:Fire("TEAMGREENBEAN") end)
+        WindUI:Notify({ Title = "Redeem", Content = "Da gui code TEAMGREENBEAN", Icon = "check", Duration = 3 })
+    end
+})
+
 GAGTab:Section({ Title = "Tiện ích" })
 
 GAGTab:Toggle({
@@ -1348,6 +2304,728 @@ GAGTab:Toggle({
 })
 
 ------------------------------------------------------------
+-- 13b) WEBHOOK (Discord notification)
+------------------------------------------------------------
+
+local WebhookTab = Window:Tab({ Title = "Webhook", Icon = "bell" })
+WebhookTab:Section({ Title = "Discord Webhook" })
+
+local WEBHOOK_SAVE_PATH = "ntmthub_webhook.txt"
+local webhookUrl = ""
+local webhookEnabled = false
+local webhookIntervalMinutes = 5
+local webhookInterval = webhookIntervalMinutes * 60
+
+-- Load webhook url da save
+if hasFs and isfile and isfile(WEBHOOK_SAVE_PATH) then
+    local ok, saved = pcall(readfile, WEBHOOK_SAVE_PATH)
+    if ok and saved and #saved > 0 then
+        webhookUrl = saved:gsub("^%s+", ""):gsub("%s+$", "")
+    end
+end
+
+-- POST tien ich (multi-executor)
+local function universalHttpPost(url, jsonBody)
+    local req = (syn and syn.request) or (http and http.request) or http_request or request or (fluxus and fluxus.request)
+    if req then
+        local res = req({
+            Url = url,
+            Method = "POST",
+            Headers = { ["Content-Type"] = "application/json" },
+            Body = jsonBody,
+        })
+        return res and (res.StatusCode or res.Status or 0)
+    end
+    -- Fallback HttpService (chi work neu HttpService dat ban quyen)
+    local HS = game:GetService("HttpService")
+    local ok = pcall(function()
+        HS:PostAsync(url, jsonBody, Enum.HttpContentType.ApplicationJson)
+    end)
+    return ok and 200 or 0
+end
+
+-- JSON encode (HttpService)
+local HttpService = game:GetService("HttpService")
+local function jsonEncode(t)
+    local ok, s = pcall(function() return HttpService:JSONEncode(t) end)
+    return ok and s or "{}"
+end
+
+------------------------------------------------------------
+-- Weather detection
+------------------------------------------------------------
+
+local WEATHER_NAMES = {
+    "Rain", "Lightning", "Rainbow", "Snowfall", "Starfall", "Aurora Borealis",
+    "Blood Moon", "Midas Moon", "Rainbow Moon", "Blizzard", "Aurora",
+}
+
+local function findActiveWeather()
+    local WS = Services.Workspace
+    local RS = Services.ReplicatedStorage
+
+    -- Uu tien ActiveWeather attribute (Blood Moon, Rain, ...)
+    local active = WS:GetAttribute("ActiveWeather")
+    if type(active) == "string" and active ~= "" then return active end
+    active = RS:GetAttribute("ActiveWeather")
+    if type(active) == "string" and active ~= "" then return active end
+
+    for _, parent in ipairs({ WS, RS }) do
+        local obj = parent:FindFirstChild("ActiveWeather")
+        if obj then
+            if obj:IsA("StringValue") and obj.Value ~= "" then return obj.Value end
+            if obj:IsA("Folder") or obj:IsA("Configuration") then
+                for _, c in ipairs(obj:GetChildren()) do
+                    if c:IsA("BoolValue") and c.Value then return c.Name end
+                    if c:IsA("StringValue") and c.Value ~= "" then return c.Value end
+                end
+            end
+        end
+    end
+
+    -- Workspace weather effects
+    for _, name in ipairs({ "WeatherEvents", "Weather", "WeatherEffects" }) do
+        local obj = WS:FindFirstChild(name)
+        if obj then
+            for _, c in ipairs(obj:GetChildren()) do
+                for _, wn in ipairs(WEATHER_NAMES) do
+                    if c.Name:lower():find(wn:lower(), 1, true) then return wn end
+                end
+            end
+        end
+    end
+
+    local phase = WS:GetAttribute("ActivePhase")
+    if type(phase) == "string" and phase ~= "" then return phase end
+
+    local night = RS:FindFirstChild("Night")
+    if night and night.Value then return "Night" end
+    return "Day"
+end
+
+local function findWeatherEndTime()
+    local WS = Services.Workspace
+    local phaseEnd = WS:GetAttribute("PhaseDuration")
+    if phaseEnd then
+        local now = (WS.GetServerTimeNow and WS:GetServerTimeNow()) or os.time()
+        local remain = math.max(0, tonumber(phaseEnd) - now)
+        return ("%dm %ds"):format(math.floor(remain / 60), remain % 60)
+    end
+    local RS = Services.ReplicatedStorage
+    for _, name in ipairs({ "WeatherEndTime", "WeatherEnd", "EndTime", "WeatherUnixEnd" }) do
+        local v = RS:FindFirstChild(name)
+        if v and v.Value then
+            local n = tonumber(v.Value)
+            if n then
+                if n > os.time() then return os.date("%H:%M:%S", n) end
+                return ("~%ds"):format(math.floor(n))
+            end
+        end
+    end
+    return "N/A"
+end
+
+------------------------------------------------------------
+-- Inventory snapshot
+------------------------------------------------------------
+
+local function getInventorySnapshot()
+    local lines = {}
+    if gearReplica and gearReplica.Data and gearReplica.Data.Inventory then
+        local inv = gearReplica.Data.Inventory
+        for category, bucket in pairs(inv) do
+            if type(bucket) == "table" then
+                for key, entry in pairs(bucket) do
+                    local count = 0
+                    local label = tostring(key)
+                    if type(entry) == "number" then
+                        count = entry
+                    elseif type(entry) == "table" then
+                        count = entry.Count or entry.Amount or 1
+                        label = entry.Name or entry.FruitName or label
+                    end
+                    if count > 0 then
+                        table.insert(lines, { text = ("[%s] %s x%d"):format(tostring(category), label, count), count = count })
+                    end
+                end
+            end
+        end
+    end
+    if #lines == 0 then
+        for _, container in ipairs({ LocalPlayer.Character, LocalPlayer:FindFirstChild("Backpack") }) do
+            if container then
+                for _, tool in ipairs(container:GetChildren()) do
+                    if tool:IsA("Tool") then
+                        local count = tonumber(tool:GetAttribute("Count")) or 1
+                        table.insert(lines, { text = ("%s x%d"):format(tool.Name, count), count = count })
+                    end
+                end
+            end
+        end
+    end
+    table.sort(lines, function(a, b) return a.count > b.count end)
+    local out, total = {}, 0
+    for _, it in ipairs(lines) do
+        table.insert(out, it.text)
+        total = total + it.count
+    end
+    return out, total
+end
+
+------------------------------------------------------------
+-- Build embed
+------------------------------------------------------------
+
+local function buildEmbed()
+    local accountName = LocalPlayer.Name
+
+    local weather = findActiveWeather()
+    local weatherEnd = findWeatherEndTime()
+
+    local seedList, gearList = {}, {}
+    for name, amt in pairs(BoughtSeeds) do
+        if amt > 0 then table.insert(seedList, { name = name, amt = amt }) end
+    end
+    for name, amt in pairs(BoughtGears) do
+        if amt > 0 then table.insert(gearList, { name = name, amt = amt }) end
+    end
+    table.sort(seedList, function(a, b) return a.amt > b.amt end)
+    table.sort(gearList, function(a, b) return a.amt > b.amt end)
+
+    local buyLines = {}
+    local maxRows = math.max(#seedList, #gearList, 1)
+    for i = 1, maxRows do
+        local s = seedList[i]
+        local g = gearList[i]
+        local left = s and ("[%s x%d]"):format(s.name, s.amt) or "[-]"
+        local right = g and ("[%s x%d]"):format(g.name, g.amt) or "[-]"
+        table.insert(buyLines, left .. "  " .. right)
+    end
+    if #buyLines == 0 then table.insert(buyLines, "[chua mua seed/gear]") end
+
+    local petLines = {}
+    for name, amt in pairs(BoughtPets) do
+        if amt > 0 then table.insert(petLines, ("[%s x%d]"):format(name, amt)) end
+    end
+    if #petLines == 0 then table.insert(petLines, "[chua mua pet]") end
+
+    local invLines, invTotal = getInventorySnapshot()
+    if #invLines == 0 then table.insert(invLines, "[empty]") end
+
+    local sheckles = getSheckles()
+    local stealText = StolenFruits > 0 and tostring(StolenFruits) or "none"
+
+    local desc = table.concat({
+        ("** %s **"):format(accountName),
+        "",
+        "** weather: **",
+        ("[%s] [end: %s]"):format(weather, weatherEnd),
+        "",
+        "** seed and gear **",
+        table.concat(buyLines, "\n"),
+        "",
+        "** pet **",
+        table.concat(petLines, "\n"),
+        "",
+        "** inventory **",
+        table.concat(invLines, "\n"),
+        "",
+        ("sheckles amount: %s"):format(tostring(sheckles)),
+        ("fruit steal: %s"):format(stealText),
+    }, "\n")
+
+    return {
+        username = "NTMT HUB",
+        embeds = {
+            {
+                title = "NTMT HUB | Grow a Garden 2",
+                description = desc,
+                color = 5763719,
+                footer = { text = ("Inv items: %d"):format(invTotal) },
+                timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+            },
+        },
+    }
+end
+
+local function sendWebhook(reason)
+    if not webhookUrl or webhookUrl == "" or not webhookUrl:lower():find("discord") then
+        WindUI:Notify({ Title = "Webhook", Content = "URL webhook khong hop le", Icon = "circle-x", Duration = 3 })
+        return false
+    end
+    local body = jsonEncode(buildEmbed())
+    local status = universalHttpPost(webhookUrl, body)
+    if status >= 200 and status < 300 then
+        if reason then print(("[NTMT HUB] Webhook sent (%s) status=%s"):format(reason, tostring(status))) end
+        return true
+    else
+        warn(("[NTMT HUB] Webhook FAILED status=%s"):format(tostring(status)))
+        return false
+    end
+end
+
+pcall(function()
+    WebhookTab:Input({
+        Title = "Webhook URL",
+        Desc  = "Discord webhook URL",
+        Value = webhookUrl,
+        InputIcon = "link",
+        Placeholder = "https://discord.com/api/webhooks/...",
+        Callback = function(v)
+            webhookUrl = tostring(v or ""):gsub("^%s+", ""):gsub("%s+$", "")
+            if hasFs and writefile then
+                pcall(writefile, WEBHOOK_SAVE_PATH, webhookUrl)
+            end
+        end,
+    })
+end)
+
+WebhookTab:Toggle({
+    Title = "Auto Notification",
+    Desc  = "Gui webhook theo so phut da nhap",
+    Default = false,
+    Callback = function(v)
+        webhookEnabled = v
+        if v and (webhookUrl == "" or not webhookUrl:lower():find("discord")) then
+            WindUI:Notify({ Title = "Webhook", Content = "Hay nhap URL webhook truoc!", Icon = "circle-x", Duration = 4 })
+        end
+        WindUI:Notify({
+            Title = "Auto Notification",
+            Content = v and ("DA BAT - moi " .. webhookIntervalMinutes .. " phut") or "Da tat",
+            Icon = v and "bell" or "bell-off",
+            Duration = 2,
+        })
+    end
+})
+
+pcall(function()
+    WebhookTab:Input({
+        Title = "Chu ky gui (phut)",
+        Desc  = "1 = 1 phut | 2 = 2 phut | ...",
+        Value = tostring(webhookIntervalMinutes),
+        InputIcon = "clock",
+        Placeholder = "5",
+        Callback = function(v)
+            local n = tonumber(tostring(v or ""):match("%d+"))
+            if n and n >= 1 then
+                webhookIntervalMinutes = math.floor(n)
+                webhookInterval = webhookIntervalMinutes * 60
+            end
+        end,
+    })
+end)
+
+WebhookTab:Button({
+    Title = "Test gui webhook ngay",
+    Icon  = "send",
+    Callback = function()
+        if sendWebhook("manual") then
+            WindUI:Notify({ Title = "Webhook", Content = "Gui thanh cong!", Icon = "check", Duration = 3 })
+        else
+            WindUI:Notify({ Title = "Webhook", Content = "Gui that bai - check URL & executor co HTTP POST", Icon = "circle-x", Duration = 4 })
+        end
+    end
+})
+
+WebhookTab:Button({
+    Title = "Reset bo dem mua seed/gear",
+    Icon  = "trash-2",
+    Callback = function()
+        BoughtSeeds = {}
+        BoughtGears = {}
+        BoughtPets  = {}
+        StolenFruits = 0
+        WindUI:Notify({ Title = "Reset", Content = "Bo dem mua = 0", Icon = "circle-check", Duration = 2 })
+    end
+})
+
+-- Auto webhook loop
+task.spawn(function()
+    while true do
+        task.wait(math.max(60, webhookIntervalMinutes * 60))
+        if webhookEnabled and webhookUrl and webhookUrl ~= "" then
+            pcall(sendWebhook, "auto")
+        end
+    end
+end)
+
+------------------------------------------------------------
+-- 13c) JOIN SERVER (JobId)
+------------------------------------------------------------
+
+local function hopRandomServer()
+    local TS = game:GetService("TeleportService")
+    local HS = game:GetService("HttpService")
+    local placeId = game.PlaceId
+    local url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100"):format(placeId)
+    local ok, body = pcall(function() return universalHttpGet(url) end)
+    if not ok or not body then
+        WindUI:Notify({ Title = "Server Hop", Content = "Khong lay duoc server list", Icon = "circle-x", Duration = 4 })
+        return false
+    end
+    local ok2, data = pcall(function() return HS:JSONDecode(body) end)
+    if not ok2 or type(data) ~= "table" then return false end
+    local candidates = {}
+    for _, s in ipairs(data.data or {}) do
+        if s.id and s.id ~= game.JobId then
+            table.insert(candidates, s.id)
+        end
+    end
+    if #candidates == 0 then
+        WindUI:Notify({ Title = "Server Hop", Content = "Khong co server khac", Icon = "circle-x", Duration = 3 })
+        return false
+    end
+    local jobId = candidates[math.random(1, #candidates)]
+    pcall(function() TS:TeleportToPlaceInstance(placeId, jobId, LocalPlayer) end)
+    return true
+end
+
+local ServerTab = Window:Tab({ Title = "Server Hop", Icon = "server" })
+ServerTab:Section({ Title = "Join Server theo JobId" })
+
+local pendingJobId = ""
+
+pcall(function()
+    ServerTab:Input({
+        Title = "JobId",
+        Desc  = "Nhap JobId server muon join (vd: 442d0a7c-9ace-408c-9a4b-6979a1308ad7)",
+        Value = "",
+        InputIcon = "hash",
+        Placeholder = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+        Callback = function(v)
+            pendingJobId = tostring(v or ""):gsub("^%s+", ""):gsub("%s+$", "")
+        end,
+    })
+end)
+
+ServerTab:Button({
+    Title = "JOIN server",
+    Icon  = "log-in",
+    Desc  = "TP toi server co JobId vua nhap o tren",
+    Callback = function()
+        if pendingJobId == "" or #pendingJobId < 10 then
+            WindUI:Notify({ Title = "Lỗi", Content = "JobId trong hoac qua ngan", Icon = "circle-x", Duration = 3 })
+            return
+        end
+        WindUI:Notify({ Title = "Server Hop", Content = "Dang TP toi " .. pendingJobId:sub(1, 8) .. "...", Icon = "send", Duration = 3 })
+
+        local TS = game:GetService("TeleportService")
+        -- queue teleport de chac chan sau rejoin (neu executor support)
+        local payload = string.format(
+            'game:GetService("TeleportService"):TeleportToPlaceInstance(%d, %q, game:GetService("Players").LocalPlayer)',
+            game.PlaceId, pendingJobId
+        )
+        if queue_on_teleport then pcall(queue_on_teleport, payload)
+        elseif queueteleport then pcall(queueteleport, payload)
+        elseif syn and syn.queue_on_teleport then pcall(syn.queue_on_teleport, payload)
+        end
+
+        local ok, err = pcall(function()
+            TS:TeleportToPlaceInstance(game.PlaceId, pendingJobId, LocalPlayer)
+        end)
+        if not ok then
+            WindUI:Notify({ Title = "Server Hop", Content = "Teleport that bai: " .. tostring(err), Icon = "circle-x", Duration = 5 })
+        end
+    end
+})
+
+ServerTab:Button({
+    Title = "Re-join server hien tai",
+    Icon  = "refresh-cw",
+    Callback = function()
+        local TS = game:GetService("TeleportService")
+        pcall(function()
+            TS:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer)
+        end)
+    end
+})
+
+ServerTab:Button({
+    Title = "Hop server khac (1 click)",
+    Icon  = "shuffle",
+    Desc  = "Random hop sang server khac",
+    Callback = function()
+        WindUI:Notify({ Title = "Server Hop", Content = "Dang hop server...", Icon = "send", Duration = 2 })
+        hopRandomServer()
+    end
+})
+
+ServerTab:Button({
+    Title = "Copy JobId hien tai",
+    Icon  = "copy",
+    Callback = function()
+        local jobId = tostring(game.JobId or "")
+        local clip = setclipboard or (Clipboard and Clipboard.set) or toclipboard
+        if clip then pcall(clip, jobId) end
+        WindUI:Notify({ Title = "JobId", Content = jobId, Icon = "copy", Duration = 5 })
+        print("[NTMT HUB] Current JobId:", jobId)
+    end
+})
+
+------------------------------------------------------------
+-- 13c2) SERVER - AUTO FIND PET
+------------------------------------------------------------
+
+local FindPetTab = Window:Tab({ Title = "Server", Icon = "radar" })
+
+local FIND_PET_LIST = {
+    "Frog", "Bunny", "Owl", "Deer", "Turtle", "Robin", "Bee", "Monkey", "Bear",
+    "Golden Dragonfly", "Unicorn", "Raccoon", "Black Dragon", "Ice Serpent",
+    "Golden Bee", "Phoenix", "Dragon", "Cat", "Dog", "Penguin",
+}
+
+local findPetTarget = ""
+local autoFindPet = false
+local isFindingPet = false
+
+local function serverHasPet(petName)
+    if petName == "" then return false end
+    for _, model in ipairs(collectWildPetModels()) do
+        local species = model:GetAttribute("PetName") or model.Name
+        if matchesPetName(species, petName) then return true, model end
+    end
+    return false
+end
+
+FindPetTab:Section({ Title = "Auto Find Pet" })
+
+pcall(function()
+    FindPetTab:Dropdown({
+        Title = "Chon pet can tim",
+        Values = FIND_PET_LIST,
+        Value = nil,
+        Multi = false,
+        AllowNone = true,
+        Callback = function(v)
+            if type(v) == "string" and v ~= "" then
+                findPetTarget = v
+            elseif type(v) == "table" then
+                for k, val in pairs(v) do
+                    findPetTarget = (type(val) == "string" and val) or (type(k) == "string" and k) or findPetTarget
+                    break
+                end
+            end
+        end,
+    })
+end)
+
+FindPetTab:Toggle({
+    Title = "Auto Find Pet",
+    Desc  = "Tim server co pet da chon, tu hop khi tim thay",
+    Default = false,
+    Callback = function(v)
+        autoFindPet = v
+        if v and findPetTarget == "" then
+            WindUI:Notify({ Title = "Find Pet", Content = "Chon pet truoc!", Icon = "circle-x", Duration = 3 })
+            autoFindPet = false
+            return
+        end
+        WindUI:Notify({ Title = "Auto Find Pet", Content = v and "DA BAT" or "Da tat", Icon = v and "play" or "pause", Duration = 2 })
+    end
+})
+
+FindPetTab:Button({
+    Title = "Scan server hien tai",
+    Icon  = "search",
+    Callback = function()
+        if findPetTarget == "" then
+            WindUI:Notify({ Title = "Find Pet", Content = "Chon pet truoc!", Icon = "circle-x", Duration = 3 })
+            return
+        end
+        local found = serverHasPet(findPetTarget)
+        WindUI:Notify({
+            Title = "Find Pet",
+            Content = found and ("Co " .. findPetTarget .. " tren server nay!") or ("Khong co " .. findPetTarget),
+            Icon = found and "check" or "x",
+            Duration = 4,
+        })
+    end
+})
+
+FindPetTab:Button({
+    Title = "Hop server khac ngay",
+    Icon  = "shuffle",
+    Callback = function()
+        hopRandomServer()
+    end
+})
+
+task.spawn(function()
+    while true do
+        task.wait(2)
+        if autoFindPet and findPetTarget ~= "" and not isFindingPet then
+            isFindingPet = true
+            pcall(function()
+                local found = serverHasPet(findPetTarget)
+                if found then
+                    autoFindPet = false
+                    WindUI:Notify({
+                        Title = "Pet Found!",
+                        Content = findPetTarget .. " - dung hop, o lai server nay",
+                        Icon = "check",
+                        Duration = 8,
+                    })
+                else
+                    task.wait(1)
+                    hopRandomServer()
+                    task.wait(8)
+                end
+            end)
+            isFindingPet = false
+        end
+    end
+end)
+
+------------------------------------------------------------
+-- 13e) SHOP STOCK (Live)
+------------------------------------------------------------
+
+local ShopTab = Window:Tab({ Title = "Shop Stock", Icon = "shopping-bag" })
+
+ShopTab:Section({ Title = "Seed Shop (live)" })
+local seedStockPara = ShopTab:Paragraph({
+    Title = "Shop Seed stock right now",
+    Desc  = "Dang tai...",
+})
+
+ShopTab:Section({ Title = "Gear Shop (live)" })
+local gearStockPara = ShopTab:Paragraph({
+    Title = "Tat ca gear dang stock",
+    Desc  = "Dang tai...",
+})
+
+ShopTab:Section({ Title = "Restock timer" })
+local restockPara = ShopTab:Paragraph({
+    Title = "Next restock",
+    Desc  = "Dang tai...",
+})
+
+local function buildSeedStockText()
+    local items = getSeedShopItems()
+    if not items then return "(Khong tim thay StockValues.SeedShop)" end
+    local list = {}
+    for _, val in ipairs(items:GetChildren()) do
+        if val:IsA("ValueBase") then
+            local stock = getSeedRemainingStock(val.Name)
+            if stock > 0 then
+                table.insert(list, { name = val.Name, stock = stock, cost = getSeedCost(val.Name) })
+            end
+        end
+    end
+    table.sort(list, function(a, b) return a.stock > b.stock end)
+    local lines = {}
+    for _, it in ipairs(list) do
+        table.insert(lines, ("%s x%d | %s"):format(it.name, it.stock, it.cost and (tostring(it.cost) .. " sheckles") or "?"))
+    end
+    if #lines == 0 then return "(Het stock seed)" end
+    return table.concat(lines, "\n")
+end
+
+local function buildGearStockText()
+    local shop = getGearShopFolder()
+    local items = shop and shop:FindFirstChild("Items")
+    if not items then return "(Khong tim thay StockValues.GearShop)" end
+    local list = {}
+    for _, val in ipairs(items:GetChildren()) do
+        if val:IsA("ValueBase") then
+            local stock = getGearRemainingStock(val.Name)
+            table.insert(list, { name = val.Name, stock = stock, cost = getGearCost(val.Name) })
+        end
+    end
+    table.sort(list, function(a, b)
+        if a.stock ~= b.stock then return a.stock > b.stock end
+        return a.name < b.name
+    end)
+    local lines = {}
+    local inStock = 0
+    for _, it in ipairs(list) do
+        if it.stock > 0 then
+            inStock = inStock + 1
+            table.insert(lines, ("%s x%d | %s"):format(it.name, it.stock, it.cost and (tostring(it.cost) .. " sheckles") or "?"))
+        end
+    end
+    if #lines == 0 then return "(Het stock gear)" end
+    table.insert(lines, 1, ("--- %d gear dang stock ---"):format(inStock))
+    return table.concat(lines, "\n")
+end
+
+local function buildRestockText()
+    local stockRoot = Services.ReplicatedStorage:FindFirstChild("StockValues")
+    local seedShop = stockRoot and stockRoot:FindFirstChild("SeedShop")
+    local seedNext = seedShop and seedShop:FindFirstChild("UnixNextRestock")
+    local gearShop = getGearShopFolder()
+    local gearNext = gearShop and gearShop:FindFirstChild("UnixNextRestock")
+    local lines = {}
+    if seedNext and tonumber(seedNext.Value) then
+        local delta = math.max(0, tonumber(seedNext.Value) - os.time())
+        table.insert(lines, ("Seed: %dm %ds"):format(math.floor(delta / 60), delta % 60))
+    end
+    if gearNext and tonumber(gearNext.Value) then
+        local delta = math.max(0, tonumber(gearNext.Value) - os.time())
+        table.insert(lines, ("Gear: %dm %ds"):format(math.floor(delta / 60), delta % 60))
+    end
+    if #lines == 0 then return "(Khong co timer)" end
+    return table.concat(lines, "\n")
+end
+
+local function refreshShopStockUI()
+    pcall(function()
+        seedStockPara:SetDesc(buildSeedStockText())
+        gearStockPara:SetDesc(buildGearStockText())
+        restockPara:SetDesc(buildRestockText())
+    end)
+end
+
+ShopTab:Button({
+    Title = "Refresh ngay",
+    Icon  = "refresh-cw",
+    Callback = function()
+        refreshShopStockUI()
+        WindUI:Notify({ Title = "Shop Stock", Content = "Da refresh", Icon = "refresh-cw", Duration = 2 })
+    end,
+})
+
+local function hookShopRestockWatchers()
+    local stockRoot = Services.ReplicatedStorage:FindFirstChild("StockValues")
+    if not stockRoot then return end
+    local function watchRestock(shopFolder)
+        if not shopFolder then return end
+        local last = shopFolder:FindFirstChild("UnixLastRestock")
+        if last and last:IsA("ValueBase") then
+            last.Changed:Connect(function()
+                task.defer(refreshShopStockUI)
+            end)
+        end
+        local items = shopFolder:FindFirstChild("Items")
+        if items then
+            items.ChildAdded:Connect(function(ch)
+                task.defer(refreshShopStockUI)
+                if ch:IsA("ValueBase") then
+                    ch.Changed:Connect(function() task.defer(refreshShopStockUI) end)
+                end
+            end)
+            for _, child in ipairs(items:GetChildren()) do
+                if child:IsA("ValueBase") then
+                    child.Changed:Connect(function() task.defer(refreshShopStockUI) end)
+                end
+            end
+        end
+    end
+    watchRestock(stockRoot:FindFirstChild("SeedShop"))
+    watchRestock(stockRoot:FindFirstChild("GearShop"))
+end
+
+task.spawn(function()
+    task.wait(2)
+    pcall(hookShopRestockWatchers)
+    refreshShopStockUI()
+    while true do
+        refreshShopStockUI()
+        task.wait(3)
+    end
+end)
+
+------------------------------------------------------------
 -- 14) MAIN LOOPS
 ------------------------------------------------------------
 
@@ -1356,20 +3034,9 @@ task.spawn(function()
     while true do
         if genv.ftgs_AutoHarvest then
             pcall(function()
-                local hrp = getRoot(LocalPlayer)
-                local origCF = hrp and hrp.CFrame
-                local plants = getHarvestablePlants()
-                if genv.ftgs_HarvestInfRange and hrp and origCF then
-                    for _, plant in ipairs(plants) do
-                        if not genv.ftgs_AutoHarvest then break end
-                        harvestPlantInfRange(plant, nil)
-                    end
-                    pcall(function() hrp.CFrame = origCF end)
-                else
-                    for _, plant in ipairs(plants) do
-                        if not genv.ftgs_AutoHarvest then break end
-                        harvestPlant(plant)
-                    end
+                for _, plant in ipairs(getHarvestablePlants()) do
+                    if not genv.ftgs_AutoHarvest then break end
+                    harvestPlant(plant)
                 end
             end)
         end
@@ -1385,63 +3052,76 @@ task.spawn(function()
     end
 end)
 
--- Auto Steal
+-- Auto Steal: nhanh, best fruit, ve garden sau 3 trai
 task.spawn(function()
     while true do
-        task.wait(0.5)
         if genv.ftgs_AutoSteal and isNightTime() then
-            for _ = 1, 30 do
-                if not (genv.ftgs_AutoSteal and isNightTime()) then break end
-                local target = select(1, getMostValuableSteal())
-                if target then pcall(stealFruit, target) else break end
+            local target = select(1, getMostValuableSteal())
+            if target then
+                pcall(stealFruit, target)
+                stealBurstCount = stealBurstCount + 1
+                if stealBurstCount >= stealsBeforeReturn then
+                    stealBurstCount = 0
+                    pcall(returnToOwnPlot)
+                end
+                task.wait(0.02)
+            else
+                stealBurstCount = 0
+                task.wait(0.15)
             end
-            if stealReturnAfter then pcall(returnToOwnPlot) end
+        else
+            stealBurstCount = 0
+            task.wait(0.2)
         end
     end
 end)
 
--- Auto Buy
+-- Auto Buy Seed (sweep based)
 task.spawn(function()
-    while true do
-        task.wait(buyInterval)
+    while task.wait(Config.BuySeedSweepDelay) do
         if genv.ftgs_AutoBuySeed then
-            for _, s in ipairs(SEEDS_LIST) do
-                if buyAllSeeds or selectedSeeds[s] then
-                    pcall(buySeed, s, buyAmount)
-                end
-            end
-        end
-        if genv.ftgs_AutoBuyGear then
-            for _, g in ipairs(GEARS_LIST) do
-                if buyAllGears or selectedGears[g] then
-                    pcall(buyGear, g, buyAmount)
-                end
-            end
+            pcall(buySeedSweep)
         end
     end
 end)
 
--- Auto Plant
+-- Auto Buy Gear (sweep based, verify inventory)
+task.spawn(function()
+    while task.wait(Config.BuyGearSweepDelay) do
+        if genv.ftgs_AutoBuyGear then
+            pcall(buyGearSweep)
+        end
+    end
+end)
+
+-- Auto Buy Pet (Net.Pets.WildPetTame)
 task.spawn(function()
     while true do
-        task.wait(plantInterval)
-        if genv.ftgs_AutoPlant then
+        task.wait(0.35)
+        if genv.ftgs_AutoBuyPet and not isCatchingPet then
             pcall(function()
-                local hrp = getRoot(LocalPlayer)
-                local seed = getEquippedSeedName()
-                if not hrp or not seed then return end
-                local center = hrp.Position
-                if plantMode == "Below" then
-                    firePlant(center, seed)
-                elseif plantMode == "Line" then
-                    for i = -2, 2 do
-                        firePlant(center + Vector3.new(i * plantSpacing, 0, 0), seed)
+                for _, model in ipairs(collectWildPetModels()) do
+                    if not genv.ftgs_AutoBuyPet or isCatchingPet then break end
+                    if not model:IsA("Model") then continue end
+                    local species = model:GetAttribute("PetName") or model.Name
+                    local wanted = BuyAllPets
+                    if not wanted then
+                        for petName, on in pairs(PetWhitelist) do
+                            if on and matchesPetName(species, petName) then
+                                wanted = true
+                                break
+                            end
+                        end
                     end
-                elseif plantMode == "Circle" then
-                    for i = 0, 5 do
-                        local ang = (i / 6) * math.pi * 2
-                        local off = Vector3.new(math.cos(ang), 0, math.sin(ang)) * plantSpacing
-                        firePlant(center + off, seed)
+                    if not wanted then continue end
+                    local ref = resolveRefPartFromModel(model)
+                    if ref and isRefTameable(ref) then
+                        isCatchingPet = true
+                        task.spawn(function()
+                            catchWildPet(model, ref)
+                            isCatchingPet = false
+                        end)
+                        break
                     end
                 end
             end)
@@ -1449,102 +3129,116 @@ task.spawn(function()
     end
 end)
 
--- Auto Collect
+-- Auto Plant: chi plant seed da chon (hoac tat ca neu PlantAll = ON)
+task.spawn(function()
+    while true do
+        task.wait(plantInterval)
+        if genv.ftgs_AutoPlant then
+            pcall(function()
+                if PlantAll then
+                    for _, seedName in ipairs(getInventorySeedNames()) do
+                        if not genv.ftgs_AutoPlant then break end
+                        plantOneSeed(seedName)
+                        task.wait(0.05)
+                    end
+                else
+                    for seedName, enabled in pairs(PlantWhitelist) do
+                        if not genv.ftgs_AutoPlant then break end
+                        if enabled and findSeedTool(seedName) then
+                            plantOneSeed(seedName)
+                            task.wait(0.05)
+                        end
+                    end
+                end
+            end)
+        end
+    end
+end)
+
+-- Auto Collect Rainbow/Gold Seed + Item Drop
 task.spawn(function()
     while true do
         task.wait(collectInterval)
-        if genv.ftgs_AutoCollect then
-            local hrp = getRoot(LocalPlayer)
-            local orig = hrp and hrp.CFrame
-            local ok, drops = pcall(scanDrops)
-            if ok and drops and #drops > 0 then
-                for _, d in ipairs(drops) do
-                    if not genv.ftgs_AutoCollect then break end
-                    pcall(collectItem, d.item, d.prompt)
+        if genv.ftgs_AutoCollectRainbowGold or genv.ftgs_AutoCollectItemDrop then
+            pcall(function()
+                -- Uu tien quet SeedPackSpawns truoc (chinh xac va nhanh hon)
+                if genv.ftgs_AutoCollectRainbowGold then
+                    local folder = getSeedPackFolder()
+                    if folder then
+                        for _, spawn in ipairs(folder:GetChildren()) do
+                            if not genv.ftgs_AutoCollectRainbowGold then break end
+                            local isR = spawn:GetAttribute("RainbowSeed") == true
+                            local isG = spawn:GetAttribute("GoldSeed") == true
+                            if isR or isG then
+                                local prompt = spawn:FindFirstChildWhichIsA("ProximityPrompt", true)
+                                if prompt then
+                                    fireCollect(spawn)
+                                end
+                            end
+                        end
+                    end
                 end
-                if collectReturn and orig and hrp then
-                    pcall(function() hrp.CFrame = orig end)
+                -- Quet workspace cho item drop (cham hon vi descendants)
+                if genv.ftgs_AutoCollectItemDrop then
+                    for _, item in ipairs(Services.Workspace:GetDescendants()) do
+                        if not genv.ftgs_AutoCollectItemDrop then break end
+                        if isItemDrop(item) then fireCollect(item) end
+                    end
                 end
-            end
+            end)
+        end
+    end
+end)
+
+-- Anti-Steal Shovel loop (scan 24/7 khi bat)
+task.spawn(function()
+    while true do
+        if genv.ftgs_AntiSteal then
+            pcall(function()
+                local stealers = findStealersInPlot()
+                if #stealers > 0 then
+                    local myRoot = getRoot(LocalPlayer)
+                    local origCF = myRoot and myRoot.CFrame
+                    for _, p in ipairs(stealers) do
+                        if not genv.ftgs_AntiSteal then break end
+                        attackPlayer(p)
+                    end
+                    if origCF and myRoot then
+                        task.wait(0.05)
+                        pcall(function() myRoot.CFrame = origCF end)
+                    end
+                end
+            end)
+            task.wait(0.05)
+        else
+            task.wait(0.25)
         end
     end
 end)
 
 ------------------------------------------------------------
--- 15) INFO / DEBUG TAB
+------------------------------------------------------------
+-- 15) INFO TAB
 ------------------------------------------------------------
 
 local InfoTab = Window:Tab({ Title = "Info", Icon = "info" })
 
-InfoTab:Section({ Title = "Trạng thái" })
-
-InfoTab:Paragraph({ Title = "Executor", Desc = Executor })
+InfoTab:Section({ Title = "Discord Script" })
 InfoTab:Paragraph({
-    Title = "Platform",
-    Desc  = (function()
-        local UIS = game:GetService("UserInputService")
-        if UIS.TouchEnabled and not UIS.MouseEnabled and not UIS.KeyboardEnabled then return "Mobile" end
-        if UIS.TouchEnabled and UIS.MouseEnabled then return "Hybrid" end
-        return "PC"
-    end)(),
-})
-InfoTab:Paragraph({ Title = "Networking module", Desc = Networking and "Loaded" or "NOT FOUND" })
-InfoTab:Paragraph({ Title = "FruitValueCalc",   Desc = FruitValueCalc and "Loaded" or "NOT FOUND" })
-InfoTab:Paragraph({ Title = "Gardens folder",   Desc = Gardens and "Found" or "NOT FOUND" })
-
-local nightStatus = InfoTab:Paragraph({
-    Title = "Night Time",
-    Desc  = isNightTime() and "DEM" or "NGAY",
+    Title = "Discord",
+    Desc  = DISCORD_LINK,
 })
 
-local plotStatus = InfoTab:Paragraph({
-    Title = "My Plot",
-    Desc  = getOwnedPlot() and ("Plot: " .. getOwnedPlot().Name) or "Không tìm thấy",
+InfoTab:Section({ Title = "Executor" })
+InfoTab:Paragraph({
+    Title = "Executor",
+    Desc  = Executor,
 })
 
-task.spawn(function()
-    while task.wait(2) do
-        pcall(function()
-            nightStatus:SetDesc(isNightTime() and "DEM" or "NGAY")
-            local plot = getOwnedPlot()
-            plotStatus:SetDesc(plot and ("Plot: " .. plot.Name) or "Không tìm thấy")
-        end)
-    end
-end)
-
-InfoTab:Section({ Title = "Debug" })
-
-InfoTab:Button({
-    Title = "List Networking categories",
-    Icon  = "list",
-    Callback = function()
-        if not Networking then
-            WindUI:Notify({ Title = "Lỗi", Content = "Networking chưa load", Icon = "x", Duration = 3 })
-            return
-        end
-        print("===== Networking categories =====")
-        for k, v in pairs(Networking) do
-            print(k, "->", type(v))
-            if type(v) == "table" then
-                for k2, _ in pairs(v) do print("    ." .. tostring(k2)) end
-            end
-        end
-        WindUI:Notify({ Title = "Debug", Content = "Xem console (F9)", Icon = "terminal", Duration = 3 })
-    end
-})
-
-InfoTab:Button({
-    Title = "Đếm fruit trên plot của bạn",
-    Icon  = "apple",
-    Callback = function()
-        local list = getHarvestablePlants()
-        WindUI:Notify({
-            Title = "Plants",
-            Content = ("%d fruit/plant"):format(#list),
-            Icon = "info",
-            Duration = 3,
-        })
-    end
+InfoTab:Section({ Title = "Account" })
+InfoTab:Paragraph({
+    Title = "Roblox User",
+    Desc  = LocalPlayer.Name,
 })
 
 print(("[NTMT HUB] Đã khởi tạo trên executor: %s"):format(Executor))
