@@ -1,0 +1,492 @@
+-- Load WindUI
+local WindUI = loadstring(game:HttpGet('https://raw.githubusercontent.com/Footagesus/WindUI/refs/heads/main/main_example.lua'))()
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local LocalPlayer = Players.LocalPlayer
+local Character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+
+task.wait(1)
+
+-- ============================================================
+-- SEED & GEAR DATA
+-- ============================================================
+
+local SEEDS = {
+    -- Common
+    { name = "Carrot",          rarity = "Common",    cost = 1 },
+    { name = "Strawberry",      rarity = "Common",    cost = 10 },
+    { name = "Blueberry",       rarity = "Common",    cost = 25 },
+    { name = "Tulip",           rarity = "Uncommon",  cost = 40 },
+    { name = "Tomato",          rarity = "Uncommon",  cost = 200 },
+    { name = "Apple",           rarity = "Uncommon",  cost = 400 },
+    { name = "Bamboo",          rarity = "Rare",      cost = 700 },
+    { name = "Corn",            rarity = "Rare",      cost = 2500 },
+    { name = "Cactus",          rarity = "Rare",      cost = 5000 },
+    { name = "Pineapple",       rarity = "Rare",      cost = 10000 },
+    { name = "Mushroom",        rarity = "Epic",      cost = 15000 },
+    { name = "Green Bean",      rarity = "Epic",      cost = 20000 },
+    { name = "Banana",          rarity = "Epic",      cost = 30000 },
+    { name = "Grape",           rarity = "Epic",      cost = 50000 },
+    { name = "Coconut",         rarity = "Epic",      cost = 70000 },
+    { name = "Mango",           rarity = "Epic",      cost = 300000 },
+    { name = "Dragon Fruit",    rarity = "Legendary", cost = 120000 },
+    { name = "Acorn",           rarity = "Legendary", cost = 700000 },
+    { name = "Cherry",          rarity = "Legendary", cost = 1200000 },
+    { name = "Sunflower",       rarity = "Legendary", cost = 5000000 },
+    { name = "Venus Fly Trap",  rarity = "Mythic",    cost = 7000000 },
+    { name = "Pomegranate",     rarity = "Mythic",    cost = 12000000 },
+    { name = "Poison Apple",    rarity = "Mythic",    cost = 25000000 },
+    { name = "Moon Bloom",      rarity = "Super",     cost = 65000000 },
+    { name = "Dragon's Breath", rarity = "Super",     cost = 90000000 },
+}
+
+local GEARS = {
+    { name = "Common Watering Can",  rarity = "Common",    cost = 2000 },
+    { name = "Common Sprinkler",     rarity = "Common",    cost = 3000 },
+    { name = "Sign",                 rarity = "Common",    cost = 4000 },
+    { name = "Uncommon Sprinkler",   rarity = "Uncommon",  cost = 10000 },
+    { name = "Trowel",               rarity = "Rare",      cost = 1000 },
+    { name = "Rare Sprinkler",       rarity = "Rare",      cost = 50000 },
+    { name = "Jump Mushroom",        rarity = "Rare",      cost = 1800 },
+    { name = "Speed Mushroom",       rarity = "Rare",      cost = 1500 },
+    { name = "Lantern",              rarity = "Common",    cost = 12000 },
+    { name = "Shrink Mushroom",      rarity = "Epic",      cost = 4500 },
+    { name = "Supersize Mushroom",   rarity = "Epic",      cost = 4500 },
+    { name = "Gnome",                rarity = "Epic",      cost = 50000 },
+    { name = "Flashbang",            rarity = "Epic",      cost = 8000 },
+    { name = "Basic Pot",            rarity = "Epic",      cost = 60000 },
+    { name = "Legendary Sprinkler",  rarity = "Legendary", cost = 100000 },
+    { name = "Invisibility Mushroom",rarity = "Legendary", cost = 18000 },
+    { name = "Teleporter",           rarity = "Legendary", cost = 18000 },
+    { name = "Wheelbarrow",          rarity = "Legendary", cost = 500000 },
+    { name = "Super Watering Can",   rarity = "Super",     cost = 250000 },
+    { name = "Super Sprinkler",      rarity = "Super",     cost = 300000 },
+}
+
+-- ============================================================
+-- STATE
+-- ============================================================
+
+local State = {
+    AutoPlantAll      = false,
+    AutoPlantSelected = false,
+    AntiSteal         = false,
+    AutoBuyAllSeeds   = false,
+    AutoBuyAllGears   = false,
+    AutoBuySelSeeds   = false,
+    AutoBuySelGears   = false,
+    SelectedSeeds     = {},
+    SelectedGears     = {},
+}
+
+-- ============================================================
+-- HELPER FUNCTIONS
+-- ============================================================
+
+local function getPlots()
+    local plots = {}
+    -- Adjust path to match actual game structure
+    local farm = workspace:FindFirstChild("Farms") or workspace:FindFirstChild("Garden")
+    if farm then
+        local playerFarm = farm:FindFirstChild(LocalPlayer.Name) or farm:FindFirstChild(tostring(LocalPlayer.UserId))
+        if playerFarm then
+            for _, v in pairs(playerFarm:GetDescendants()) do
+                if v.Name == "Plot" or v.Name == "FarmPlot" or v:HasTag("Plot") then
+                    table.insert(plots, v)
+                end
+            end
+        end
+    end
+    return plots
+end
+
+local function getSeedsInInventory()
+    local seeds = {}
+    local inv = LocalPlayer:FindFirstChild("Inventory") or LocalPlayer:FindFirstChild("Backpack")
+    if inv then
+        for _, item in pairs(inv:GetChildren()) do
+            if item.Name:lower():find("seed") or (item:FindFirstChild("Type") and item.Type.Value == "Seed") then
+                table.insert(seeds, item)
+            end
+        end
+    end
+    return seeds
+end
+
+local function plantSeed(seed, plot)
+    -- Fire the game's remote for planting
+    local remote = game:GetService("ReplicatedStorage"):FindFirstChild("PlantSeed", true)
+        or game:GetService("ReplicatedStorage"):FindFirstChild("Plant", true)
+    if remote then
+        remote:FireServer(seed, plot)
+    end
+end
+
+local function buySeedFromShop(seedName)
+    local remote = game:GetService("ReplicatedStorage"):FindFirstChild("BuySeed", true)
+        or game:GetService("ReplicatedStorage"):FindFirstChild("Purchase", true)
+    if remote then
+        remote:FireServer(seedName)
+    end
+end
+
+local function buyGearFromShop(gearName)
+    local remote = game:GetService("ReplicatedStorage"):FindFirstChild("BuyGear", true)
+        or game:GetService("ReplicatedStorage"):FindFirstChild("PurchaseGear", true)
+    if remote then
+        remote:FireServer(gearName)
+    end
+end
+
+local function getShopStock(shopType)
+    -- Try to read current shop stock from game
+    local shopFolder = game:GetService("ReplicatedStorage"):FindFirstChild(shopType .. "Shop")
+        or game:GetService("ReplicatedStorage"):FindFirstChild(shopType)
+    local inStock = {}
+    if shopFolder then
+        for _, item in pairs(shopFolder:GetChildren()) do
+            if item:FindFirstChild("InStock") and item.InStock.Value == true then
+                table.insert(inStock, item.Name)
+            end
+        end
+    end
+    return inStock
+end
+
+local function equipShovel()
+    local backpack = LocalPlayer:FindFirstChild("Backpack")
+    if backpack then
+        for _, tool in pairs(backpack:GetChildren()) do
+            if tool.Name:lower():find("shovel") then
+                LocalPlayer.Character.Humanoid:EquipTool(tool)
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function hitPlayer(target)
+    local tool = LocalPlayer.Character:FindFirstChildOfClass("Tool")
+    if tool then
+        local activateRemote = tool:FindFirstChild("Activate") or tool:FindFirstChildOfClass("RemoteEvent")
+        if activateRemote then
+            activateRemote:FireServer(target)
+        else
+            -- Simulate tool activation
+            local args = { target.Character and target.Character:FindFirstChild("HumanoidRootPart") }
+            tool:Activate()
+        end
+    end
+end
+
+-- ============================================================
+-- DETECT STEALER IN GARDEN
+-- ============================================================
+
+local function getMyGardenBounds()
+    local farm = workspace:FindFirstChild("Farms") or workspace:FindFirstChild("Garden")
+    if farm then
+        local playerFarm = farm:FindFirstChild(LocalPlayer.Name) or farm:FindFirstChild(tostring(LocalPlayer.UserId))
+        if playerFarm then
+            local cf, size = playerFarm:GetBoundingBox()
+            return cf.Position, size
+        end
+    end
+    return nil, nil
+end
+
+local function isPlayerInMyGarden(player)
+    if player == LocalPlayer then return false end
+    local char = player.Character
+    if not char then return false end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false end
+    local center, size = getMyGardenBounds()
+    if not center or not size then return false end
+    local diff = hrp.Position - center
+    return math.abs(diff.X) < size.X / 2 + 5
+       and math.abs(diff.Z) < size.Z / 2 + 5
+end
+
+-- ============================================================
+-- WIND UI SETUP
+-- ============================================================
+
+local Window = WindUI:CreateWindow({
+    Title = "GAG2 Script",
+    Icon = "leaf",
+    Author = "Private",
+    Tabs = true,
+    Size = UDim2.fromOffset(580, 460),
+    Resize = true,
+    Footer = true,
+})
+
+-- ======= TAB 1: AUTO PLANT =======
+local PlantTab = Window:Tab({ Name = "Auto Plant", Icon = "sprout" })
+
+local PlantSection = PlantTab:Section({ Name = "Plant Controls", Side = "Left" })
+local SeedSelectSection = PlantTab:Section({ Name = "Select Seeds to Plant", Side = "Right" })
+
+PlantSection:Toggle({
+    Name = "Auto Plant ALL Seeds",
+    Default = false,
+    Flag = "AutoPlantAll",
+    Callback = function(v)
+        State.AutoPlantAll = v
+        State.AutoPlantSelected = false -- mutually exclusive
+    end,
+})
+
+PlantSection:Toggle({
+    Name = "Auto Plant Selected Seeds",
+    Default = false,
+    Flag = "AutoPlantSelected",
+    Callback = function(v)
+        State.AutoPlantSelected = v
+        State.AutoPlantAll = false
+    end,
+})
+
+PlantSection:Button({
+    Name = "Plant Now (Once)",
+    Callback = function()
+        local plots = getPlots()
+        local seeds = getSeedsInInventory()
+        local pi = 1
+        for _, seed in pairs(seeds) do
+            if plots[pi] then
+                plantSeed(seed, plots[pi])
+                pi += 1
+                task.wait(0.15)
+            end
+        end
+    end,
+})
+
+-- Seed checkboxes for selected planting
+for _, seed in pairs(SEEDS) do
+    SeedSelectSection:Toggle({
+        Name = seed.name .. " (" .. seed.rarity .. ")",
+        Default = false,
+        Flag = "PlantSeed_" .. seed.name:gsub(" ", ""),
+        Callback = function(v)
+            State.SelectedSeeds[seed.name] = v
+        end,
+    })
+end
+
+-- ======= TAB 2: ANTI STEAL =======
+local StealTab = Window:Tab({ Name = "Anti-Steal", Icon = "shield" })
+
+local StealSection = StealTab:Section({ Name = "Garden Protection", Side = "Left" })
+local StealLog = StealTab:Section({ Name = "Steal Log", Side = "Right" })
+
+StealSection:Toggle({
+    Name = "Anti-Steal (Auto Hit Stealer)",
+    Default = false,
+    Flag = "AntiSteal",
+    Callback = function(v)
+        State.AntiSteal = v
+    end,
+})
+
+StealSection:Label({
+    Name = "When a player enters your garden at night,\nthe script equips your shovel and hits them.",
+})
+
+local stealLogLabel = StealLog:Label({ Name = "No stealer detected." })
+
+-- ======= TAB 3: AUTO BUY SEEDS =======
+local SeedBuyTab = Window:Tab({ Name = "Buy Seeds", Icon = "shopping-bag" })
+
+local SeedBuyControls = SeedBuyTab:Section({ Name = "Buy Controls", Side = "Left" })
+local SeedBuySelect = SeedBuyTab:Section({ Name = "Select Seeds to Buy", Side = "Right" })
+
+SeedBuyControls:Toggle({
+    Name = "Auto Buy ALL Seeds in Stock",
+    Default = false,
+    Flag = "AutoBuyAllSeeds",
+    Callback = function(v)
+        State.AutoBuyAllSeeds = v
+        State.AutoBuySelSeeds = false
+    end,
+})
+
+SeedBuyControls:Toggle({
+    Name = "Auto Buy Selected Seeds",
+    Default = false,
+    Flag = "AutoBuySelSeeds",
+    Callback = function(v)
+        State.AutoBuySelSeeds = v
+        State.AutoBuyAllSeeds = false
+    end,
+})
+
+SeedBuyControls:Button({
+    Name = "Buy Now (Once)",
+    Callback = function()
+        if State.AutoBuyAllSeeds or true then
+            for _, seed in pairs(SEEDS) do
+                buySeedFromShop(seed.name)
+                task.wait(0.1)
+            end
+        end
+    end,
+})
+
+for _, seed in pairs(SEEDS) do
+    SeedBuySelect:Toggle({
+        Name = seed.name .. " — " .. seed.cost .. "S (" .. seed.rarity .. ")",
+        Default = false,
+        Flag = "BuySeed_" .. seed.name:gsub(" ", ""),
+        Callback = function(v)
+            State.SelectedSeeds["buy_" .. seed.name] = v
+        end,
+    })
+end
+
+-- ======= TAB 4: AUTO BUY GEARS =======
+local GearBuyTab = Window:Tab({ Name = "Buy Gears", Icon = "wrench" })
+
+local GearBuyControls = GearBuyTab:Section({ Name = "Buy Controls", Side = "Left" })
+local GearBuySelect = GearBuyTab:Section({ Name = "Select Gears to Buy", Side = "Right" })
+
+GearBuyControls:Toggle({
+    Name = "Auto Buy ALL Gears in Stock",
+    Default = false,
+    Flag = "AutoBuyAllGears",
+    Callback = function(v)
+        State.AutoBuyAllGears = v
+        State.AutoBuySelGears = false
+    end,
+})
+
+GearBuyControls:Toggle({
+    Name = "Auto Buy Selected Gears",
+    Default = false,
+    Flag = "AutoBuySelGears",
+    Callback = function(v)
+        State.AutoBuySelGears = v
+        State.AutoBuyAllGears = false
+    end,
+})
+
+GearBuyControls:Button({
+    Name = "Buy Gears Now (Once)",
+    Callback = function()
+        for _, gear in pairs(GEARS) do
+            buyGearFromShop(gear.name)
+            task.wait(0.1)
+        end
+    end,
+})
+
+for _, gear in pairs(GEARS) do
+    GearBuySelect:Toggle({
+        Name = gear.name .. " — " .. gear.cost .. "S (" .. gear.rarity .. ")",
+        Default = false,
+        Flag = "BuyGear_" .. gear.name:gsub(" ", ""),
+        Callback = function(v)
+            State.SelectedGears["buy_" .. gear.name] = v
+        end,
+    })
+end
+
+-- ============================================================
+-- MAIN LOOP
+-- ============================================================
+
+local loopTimer  = 0
+local shopTimer  = 0
+local PLANT_INTERVAL = 2    -- seconds between plant attempts
+local SHOP_INTERVAL  = 10   -- seconds between shop buy attempts
+
+RunService.Heartbeat:Connect(function(dt)
+    loopTimer  += dt
+    shopTimer  += dt
+
+    -- === AUTO PLANT LOOP ===
+    if loopTimer >= PLANT_INTERVAL then
+        loopTimer = 0
+        if State.AutoPlantAll or State.AutoPlantSelected then
+            local plots = getPlots()
+            local seeds = getSeedsInInventory()
+            local pi = 1
+            for _, seed in pairs(seeds) do
+                if not plots[pi] then break end
+                local shouldPlant = State.AutoPlantAll
+                if not shouldPlant and State.AutoPlantSelected then
+                    -- strip "Seed" suffix from tool name to match our list
+                    local cleanName = seed.Name:gsub("Seed", ""):gsub("_", " "):gsub("  ", " "):gsub("^%s+", ""):gsub("%s+$", "")
+                    shouldPlant = State.SelectedSeeds[cleanName] == true
+                end
+                if shouldPlant then
+                    plantSeed(seed, plots[pi])
+                    pi += 1
+                end
+                task.wait(0.05)
+            end
+        end
+    end
+
+    -- === ANTI-STEAL LOOP ===
+    if State.AntiSteal then
+        for _, player in pairs(Players:GetPlayers()) do
+            if isPlayerInMyGarden(player) then
+                -- Update log label
+                if stealLogLabel then
+                    stealLogLabel:Set("⚠️ " .. player.Name .. " detected in your garden!")
+                end
+                -- Equip shovel and hit
+                if equipShovel() then
+                    task.wait(0.3)
+                    hitPlayer(player)
+                    task.wait(0.5)
+                end
+            else
+                if stealLogLabel then
+                    stealLogLabel:Set("✅ Garden is safe.")
+                end
+            end
+        end
+    end
+
+    -- === AUTO BUY SHOP LOOP (every 10s) ===
+    if shopTimer >= SHOP_INTERVAL then
+        shopTimer = 0
+
+        -- Seeds
+        if State.AutoBuyAllSeeds then
+            for _, seed in pairs(SEEDS) do
+                buySeedFromShop(seed.name)
+                task.wait(0.08)
+            end
+        elseif State.AutoBuySelSeeds then
+            for _, seed in pairs(SEEDS) do
+                if State.SelectedSeeds["buy_" .. seed.name] then
+                    buySeedFromShop(seed.name)
+                    task.wait(0.08)
+                end
+            end
+        end
+
+        -- Gears
+        if State.AutoBuyAllGears then
+            for _, gear in pairs(GEARS) do
+                buyGearFromShop(gear.name)
+                task.wait(0.08)
+            end
+        elseif State.AutoBuySelGears then
+            for _, gear in pairs(GEARS) do
+                if State.SelectedGears["buy_" .. gear.name] then
+                    buyGearFromShop(gear.name)
+                    task.wait(0.08)
+                end
+            end
+        end
+    end
+end)
